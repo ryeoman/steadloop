@@ -5,7 +5,7 @@ use std::sync::Arc;
 use steadloop_api::{AddProjectRequest, ApiClient, ApiState, build_router};
 use steadloop_core::{
     AgentEventKind, AgentRole, EffortLevel, ProviderId, RoutingPolicy, SteadloopConfig,
-    TaskComplexity, TaskSpec,
+    TaskComplexity, TaskSpec, UpdateCheckState,
 };
 use steadloop_hosts::{
     AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration, GenericMcpIntegration,
@@ -72,6 +72,20 @@ enum Commands {
     },
     /// Launch the Steadloop desktop GUI
     Gui,
+    /// Check for Steadloop updates
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateAction {
+    /// Check if a newer Steadloop release is available
+    Check {
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -267,6 +281,7 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Update { action } => handle_update(&cfg, action, cli.json).await?,
     }
 
     Ok(())
@@ -450,6 +465,14 @@ async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
     let host_reports: Vec<_> = all_integrations().into_iter().map(|h| h.detect()).collect();
     let client = make_client(cfg)?;
     let daemon_online = client.health().await;
+    let update_info = if daemon_online {
+        match client.check_update(false).await {
+            Ok(info) => info,
+            Err(_) => steadloop_api::updates::check_for_updates(cfg, false).await,
+        }
+    } else {
+        steadloop_api::updates::check_for_updates(cfg, false).await
+    };
 
     let report = serde_json::json!({
         "daemon_online": daemon_online,
@@ -457,6 +480,7 @@ async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
         "billing_mode": cfg.billing,
         "providers": provider_reports,
         "hosts": host_reports,
+        "update": update_info,
     });
     print_out(&report, json_out, || {
         println!("Steadloop Doctor");
@@ -464,6 +488,25 @@ async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
             "  Daemon: {}",
             if daemon_online { "ONLINE" } else { "OFFLINE" }
         );
+        match update_info.state {
+            UpdateCheckState::UpdateAvailable => println!(
+                "  Update: v{} available (current v{}) -> {}",
+                update_info.latest_version.as_deref().unwrap_or("?"),
+                update_info.current_version,
+                update_info
+                    .release_url
+                    .as_deref()
+                    .unwrap_or("https://github.com/ryeoman/steadloop/releases")
+            ),
+            UpdateCheckState::UpToDate => {
+                println!("  Update: v{} (up to date)", update_info.current_version)
+            }
+            UpdateCheckState::Disabled => println!("  Update: disabled"),
+            UpdateCheckState::Failed => println!(
+                "  Update: check failed ({})",
+                update_info.error.as_deref().unwrap_or("unknown error")
+            ),
+        }
         println!(
             "  Billing guard: {:?} (api_fallback={})",
             cfg.billing.mode, cfg.billing.allow_api_fallback
@@ -483,6 +526,52 @@ async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
             );
         }
     });
+    Ok(())
+}
+
+async fn handle_update(cfg: &SteadloopConfig, action: UpdateAction, json_out: bool) -> Result<()> {
+    match action {
+        UpdateAction::Check { force } => {
+            let info = match make_client(cfg) {
+                Ok(client) => match client.check_update(force).await {
+                    Ok(i) => i,
+                    Err(_) => steadloop_api::updates::check_for_updates(cfg, force).await,
+                },
+                Err(_) => steadloop_api::updates::check_for_updates(cfg, force).await,
+            };
+            print_out(&info, json_out, || match info.state {
+                UpdateCheckState::UpToDate => {
+                    println!("Steadloop v{} is up to date.", info.current_version);
+                }
+                UpdateCheckState::UpdateAvailable => {
+                    println!(
+                        "Update available: v{} -> v{}",
+                        info.current_version,
+                        info.latest_version.as_deref().unwrap_or("latest")
+                    );
+                    if let Some(ref url) = info.release_url {
+                        println!("  Release:  {url}");
+                    }
+                    if let Some(ref cli_url) = info.cli_download_url {
+                        println!("  CLI asset: {cli_url}");
+                    }
+                    if let Some(ref gui_url) = info.gui_download_url {
+                        println!("  GUI asset: {gui_url}");
+                    }
+                    println!("  Upgrade:  {}", info.upgrade_hint);
+                }
+                UpdateCheckState::Disabled => {
+                    println!("Update checks are disabled ({})", info.upgrade_hint);
+                }
+                UpdateCheckState::Failed => {
+                    println!(
+                        "Update check failed: {}",
+                        info.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            });
+        }
+    }
     Ok(())
 }
 

@@ -5,6 +5,7 @@ import { ProvidersModal } from "./components/ProvidersModal";
 import { Sidebar } from "./components/Sidebar";
 import { TaskInspector } from "./components/TaskInspector";
 import { isTaskActive, TaskFilter, TaskList } from "./components/TaskList";
+import { UpdateModal } from "./components/UpdateModal";
 import type {
   EnsureDaemonResult,
   LiveSessionSnapshot,
@@ -12,9 +13,11 @@ import type {
   ProviderHealthRecord,
   TaskRecord,
   ThemeMode,
+  UpdateInfo,
 } from "./types/steadloop";
 
 const THEME_STORAGE_KEY = "steadloop.theme";
+const DISMISSED_UPDATE_KEY = "steadloop.dismissedUpdateVersion";
 
 function applyTheme(mode: ThemeMode) {
   const root = document.documentElement;
@@ -45,6 +48,12 @@ export default function App() {
 
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [providersOpen, setProvidersOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(
+    () => localStorage.getItem(DISMISSED_UPDATE_KEY),
+  );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -96,6 +105,25 @@ export default function App() {
   useEffect(() => {
     connectDaemon();
   }, [connectDaemon]);
+
+  const runUpdateCheck = useCallback(async (force: boolean) => {
+    setUpdateChecking(true);
+    try {
+      const info = await api.checkForUpdates(force);
+      setUpdateInfo(info);
+    } catch {
+      // Non-blocking background update check
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      runUpdateCheck(false);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [runUpdateCheck]);
 
   const hasActiveTasks = useMemo(
     () => tasks.some((t) => isTaskActive(t.state)),
@@ -198,6 +226,9 @@ export default function App() {
           providers={providers}
           selectedProjectPath={selectedProjectPath}
           theme={theme}
+          updateInfo={updateInfo}
+          dismissedUpdateVersion={dismissedUpdateVersion}
+          updateChecking={updateChecking}
           onSelectProject={setSelectedProjectPath}
           onAddFolder={handleAddFolder}
           onRemoveProject={handleRemoveProject}
@@ -205,6 +236,10 @@ export default function App() {
           onReconnectDaemon={connectDaemon}
           onOpenProviders={() => setProvidersOpen(true)}
           onCycleTheme={cycleTheme}
+          onOpenUpdates={() => {
+            setUpdateModalOpen(true);
+            runUpdateCheck(true);
+          }}
         />
 
         <TaskList
@@ -282,6 +317,19 @@ export default function App() {
           } catch (e) {
             setErrorBanner(String(e));
           }
+        }}
+        onError={setErrorBanner}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        updateInfo={updateInfo}
+        checking={updateChecking}
+        onClose={() => setUpdateModalOpen(false)}
+        onCheckAgain={() => runUpdateCheck(true)}
+        onDismissVersion={(v) => {
+          localStorage.setItem(DISMISSED_UPDATE_KEY, v);
+          setDismissedUpdateVersion(v);
         }}
         onError={setErrorBanner}
       />

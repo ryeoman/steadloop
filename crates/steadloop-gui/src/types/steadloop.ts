@@ -293,3 +293,32 @@ export interface GitDirInfo {
 }
 
 export type ThemeMode = "dark" | "light" | "system";
+
+export type UpdateCheckState =
+  | "up_to_date"
+  | "update_available"
+  | "disabled"
+  | "failed";
+
+export type InstallChannel =
+  | "app_bundle"
+  | "homebrew"
+  | "cargo"
+  | "standalone";
+
+export interface UpdateInfo {
+  state: UpdateCheckState;
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  gui_download_url: string | null;
+  cli_download_url: string | null;
+  release_notes: string | null;
+  published_at: string | null;
+  install_channel: InstallChannel;
+  upgrade_hint: string;
+  checked_at: string;
+  from_cache: boolean;
+  error: string | null;
+}

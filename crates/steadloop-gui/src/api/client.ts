@@ -13,6 +13,7 @@ import type {
   TaskLogsResponse,
   TaskRecord,
   TaskSpec,
+  UpdateInfo,
   WorktreeDiff,
 } from "../types/steadloop";
 
@@ -72,4 +73,9 @@ export const api = {
     invoke<ExecutionRecord[]>("list_executions", {
       taskId: taskId ?? null,
     }),
+
+  checkForUpdates: (force: boolean) =>
+    invoke<UpdateInfo>("check_for_updates", { force }),
+  openExternalUrl: (url: string) =>
+    invoke<void>("open_external_url", { url }),
 };

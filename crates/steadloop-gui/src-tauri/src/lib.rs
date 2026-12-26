@@ -5,13 +5,14 @@ use daemon::EnsureDaemonResult;
 use git::GitDirInfo;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use steadloop_api::{
     AddProjectRequest, ApiClient, DaemonStatus, TaskDetailResponse, TaskEventsResponse,
     TaskLogsResponse,
 };
 use steadloop_core::{
     Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord,
-    TaskRecord, TaskSpec,
+    SteadloopConfig, TaskRecord, TaskSpec, UpdateInfo,
 };
 use steadloop_worktree::WorktreeDiff;
 use tauri::State;
@@ -197,6 +198,43 @@ async fn list_executions(
         .map_err(err_str)
 }
 
+#[tauri::command]
+async fn check_for_updates(state: State<'_, GuiState>, force: bool) -> Result<UpdateInfo, String> {
+    if let Ok(info) = state.client.check_update(force).await {
+        return Ok(info);
+    }
+    let cfg = SteadloopConfig::load_or_default().map_err(err_str)?;
+    Ok(steadloop_api::updates::check_for_updates(&cfg, force).await)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/ryeoman/steadloop/") {
+        return Err("Refusing to open untrusted external URL".to_string());
+    }
+    let status = if cfg!(target_os = "macos") {
+        Command::new("open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    } else {
+        Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    }
+    .map_err(err_str)?;
+
+    if !status.success() {
+        return Err("Failed to launch browser for URL".to_string());
+    }
+    Ok(())
+}
+
 pub fn run() {
     let client = daemon::make_api_client().expect("failed to load Steadloop configuration");
     tauri::Builder::default()
@@ -226,6 +264,8 @@ pub fn run() {
             enable_provider,
             disable_provider,
             list_executions,
+            check_for_updates,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Steadloop desktop app");

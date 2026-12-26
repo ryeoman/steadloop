@@ -16,6 +16,7 @@ import type {
   ProviderHealthRecord,
   TaskRecord,
   ThemeMode,
+  UpdateInfo,
 } from "../types/steadloop";
 
 interface SidebarProps {
@@ -27,6 +28,9 @@ interface SidebarProps {
   providers: ProviderHealthRecord[];
   selectedProjectPath: string | null;
   theme: ThemeMode;
+  updateInfo: UpdateInfo | null;
+  dismissedUpdateVersion: string | null;
+  updateChecking: boolean;
   onSelectProject: (repoPath: string | null) => void;
   onAddFolder: () => void;
   onRemoveProject: (id: string) => void;
@@ -34,6 +38,7 @@ interface SidebarProps {
   onReconnectDaemon: () => void;
   onOpenProviders: () => void;
   onCycleTheme: () => void;
+  onOpenUpdates: () => void;
 }
 
 function providerDotColor(p: ProviderHealthRecord): string {
@@ -52,6 +57,9 @@ export function Sidebar({
   providers,
   selectedProjectPath,
   theme,
+  updateInfo,
+  dismissedUpdateVersion,
+  updateChecking,
   onSelectProject,
   onAddFolder,
   onRemoveProject,
@@ -59,6 +67,7 @@ export function Sidebar({
   onReconnectDaemon,
   onOpenProviders,
   onCycleTheme,
+  onOpenUpdates,
 }: SidebarProps) {
   const countForProject = (repoPath: string) =>
     tasks.filter((t) => t.repo_path === repoPath).length;
@@ -415,6 +424,49 @@ export function Sidebar({
               {p.provider}
             </button>
           ))}
+        </div>
+
+        {/* Version & Update Status */}
+        <div
+          style={{
+            marginTop: 10,
+            paddingTop: 8,
+            borderTop: "1px solid var(--border-subtle)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            fontSize: 11,
+            color: "var(--text-muted)",
+          }}
+        >
+          <span className="mono">
+            {updateInfo?.current_version ? `v${updateInfo.current_version}` : "Steadloop"}
+          </span>
+          {updateInfo?.update_available &&
+          updateInfo.latest_version &&
+          updateInfo.latest_version !== dismissedUpdateVersion ? (
+            <button
+              onClick={onOpenUpdates}
+              className="badge badge-review"
+              style={{ border: "none", fontSize: 10.5 }}
+            >
+              Update v{updateInfo.latest_version}
+            </button>
+          ) : (
+            <button
+              onClick={onOpenUpdates}
+              disabled={updateChecking}
+              style={{
+                background: "transparent",
+                border: "none",
+                padding: 0,
+                fontSize: 11,
+                color: "var(--text-secondary)",
+              }}
+            >
+              {updateChecking ? "Checking…" : "Check updates"}
+            </button>
+          )}
         </div>
       </div>
     </aside>
