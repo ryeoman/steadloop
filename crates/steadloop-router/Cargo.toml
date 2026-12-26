@@ -1,0 +1,9 @@
+[package]
+name = "steadloop-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+steadloop-core = { path = "../steadloop-core" }

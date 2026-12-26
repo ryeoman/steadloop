@@ -1,0 +1,18 @@
+[package]
+name = "steadloop-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+steadloop-core = { path = "../steadloop-core" }
+steadloop-providers = { path = "../steadloop-providers" }
+steadloop-router = { path = "../steadloop-router" }
+steadloop-storage = { path = "../steadloop-storage" }
+steadloop-worktree = { path = "../steadloop-worktree" }
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
