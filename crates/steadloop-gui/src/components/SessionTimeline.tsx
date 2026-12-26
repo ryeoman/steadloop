@@ -9,7 +9,12 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  FileCode2,
+  FileText,
   GitCompare,
+  Send,
+  Terminal,
+  User,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -17,16 +22,21 @@ import type {
   AgentEvent,
   ExecutionRecord,
   LiveSessionSnapshot,
+  TaskState,
 } from "../types/steadloop";
+import { MarkdownContent } from "./MarkdownContent";
 
 type SessionViewMode = "timeline" | "raw";
 
 interface SessionTimelineProps {
   active: boolean;
+  taskState: TaskState;
   events: AgentEvent[];
   liveSession: LiveSessionSnapshot | null;
   executions: ExecutionRecord[];
   rawLogs: string;
+  followUpBusy: boolean;
+  onFollowUp: (message: string) => Promise<void>;
 }
 
 type TimelineItem =
@@ -36,6 +46,12 @@ type TimelineItem =
       attempt: number;
       provider: string;
       model?: string;
+      timestamp: string;
+    }
+  | {
+      key: string;
+      kind: "user";
+      text: string;
       timestamp: string;
     }
   | {
@@ -55,6 +71,11 @@ type TimelineItem =
       kind: "tool";
       toolName: string;
       inputSummary: string;
+      command?: string | null;
+      filePath?: string | null;
+      oldText?: string | null;
+      newText?: string | null;
+      inputJson?: string | null;
       ok?: boolean;
       outputSummary?: string;
       durationMs?: number | null;
@@ -103,7 +124,10 @@ function buildTimelineItems(events: AgentEvent[]): TimelineItem[] {
   const openTools = new Map<string, number>();
 
   for (const ev of events) {
-    if (ev.attempt_number !== lastAttempt) {
+    if (
+      ev.kind.type !== "user_message" &&
+      ev.attempt_number !== lastAttempt
+    ) {
       lastAttempt = ev.attempt_number;
       const model =
         ev.kind.type === "session_started" ? ev.kind.model : undefined;
@@ -120,9 +144,17 @@ function buildTimelineItems(events: AgentEvent[]): TimelineItem[] {
     const k = ev.kind;
     switch (k.type) {
       case "session_started":
-        break;
       case "phase_changed":
         break;
+      case "user_message": {
+        items.push({
+          key: `user-${ev.seq}`,
+          kind: "user",
+          text: k.text,
+          timestamp: ev.timestamp,
+        });
+        break;
+      }
       case "assistant_delta": {
         const targetKind = k.is_thinking ? "thinking" : "assistant";
         const last = items[items.length - 1];
@@ -161,6 +193,11 @@ function buildTimelineItems(events: AgentEvent[]): TimelineItem[] {
           kind: "tool",
           toolName: k.tool_name,
           inputSummary: k.input_summary,
+          command: k.command,
+          filePath: k.file_path,
+          oldText: k.old_text,
+          newText: k.new_text,
+          inputJson: k.input_json,
           timestamp: ev.timestamp,
         });
         if (k.call_id) {
@@ -225,12 +262,239 @@ function buildTimelineItems(events: AgentEvent[]): TimelineItem[] {
   return items;
 }
 
+function renderInlineEditDiff(oldText?: string | null, newText?: string | null) {
+  if (!oldText && !newText) return null;
+  return (
+    <div
+      className="mono"
+      style={{
+        marginTop: 8,
+        borderRadius: 6,
+        border: "1px solid rgba(148, 163, 184, 0.18)",
+        overflow: "hidden",
+        fontSize: 11.5,
+        lineHeight: 1.5,
+      }}
+    >
+      {oldText &&
+        oldText.split("\n").map((line, idx) => (
+          <div
+            key={`old-${idx}`}
+            style={{
+              background: "var(--diff-del-bg)",
+              color: "var(--diff-del-text)",
+              padding: "0 10px",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            - {line}
+          </div>
+        ))}
+      {newText &&
+        newText.split("\n").map((line, idx) => (
+          <div
+            key={`new-${idx}`}
+            style={{
+              background: "var(--diff-add-bg)",
+              color: "var(--diff-add-text)",
+              padding: "0 10px",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            + {line}
+          </div>
+        ))}
+    </div>
+  );
+}
+
+function ToolCard({
+  item,
+  open,
+  onToggle,
+}: {
+  item: Extract<TimelineItem, { kind: "tool" }>;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const lower = item.toolName.toLowerCase();
+  const isBash =
+    Boolean(item.command) ||
+    lower === "bash" ||
+    lower === "command_execution" ||
+    lower === "run_command";
+  const isEdit =
+    Boolean(item.filePath && (item.oldText || item.newText)) ||
+    lower === "edit" ||
+    lower === "multiedit" ||
+    lower === "write" ||
+    lower === "write_file";
+  const isRead =
+    lower === "read" ||
+    lower === "read_file" ||
+    lower === "grep" ||
+    lower === "glob";
+
+  const Icon = isBash ? Terminal : isEdit ? FileCode2 : isRead ? FileText : Wrench;
+  const headerPreview = isBash
+    ? `$ ${item.command ?? item.inputSummary}`
+    : isEdit && item.filePath
+      ? item.filePath
+      : item.inputSummary || item.filePath || "";
+
+  const addedLines = item.newText ? item.newText.split("\n").length : 0;
+  const removedLines = item.oldText ? item.oldText.split("\n").length : 0;
+
+  return (
+    <div
+      style={{
+        border: "1px solid rgba(148, 163, 184, 0.22)",
+        borderRadius: 7,
+        padding: "7px 10px",
+        background: "rgba(15, 23, 42, 0.55)",
+        fontSize: 12,
+      }}
+    >
+      <button
+        onClick={onToggle}
+        style={{
+          width: "100%",
+          background: "transparent",
+          border: "none",
+          color: "#e2e8f0",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          padding: 0,
+          textAlign: "left",
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            minWidth: 0,
+            flex: 1,
+          }}
+        >
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          <Icon size={12} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+          <strong className="mono" style={{ fontSize: 11.5, flexShrink: 0 }}>
+            {item.toolName}
+          </strong>
+          {headerPreview && (
+            <span
+              className="mono"
+              style={{
+                fontSize: 11,
+                color: isBash ? "#93c5fd" : "var(--text-muted)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={headerPreview}
+            >
+              {headerPreview}
+            </span>
+          )}
+          {isEdit && (addedLines > 0 || removedLines > 0) && (
+            <span className="mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+              {addedLines > 0 && (
+                <span style={{ color: "var(--green)", marginRight: 4 }}>
+                  +{addedLines}
+                </span>
+              )}
+              {removedLines > 0 && (
+                <span style={{ color: "var(--red)" }}>-{removedLines}</span>
+              )}
+            </span>
+          )}
+        </span>
+        <span style={{ flexShrink: 0 }}>
+          {item.ok === undefined ? (
+            <span style={{ fontSize: 11, color: "var(--amber)" }}>running</span>
+          ) : item.ok ? (
+            <CheckCircle2 size={13} style={{ color: "var(--green)" }} />
+          ) : (
+            <XCircle size={13} style={{ color: "var(--red)" }} />
+          )}
+        </span>
+      </button>
+
+      {open && (
+        <div style={{ marginTop: 8 }}>
+          {isBash && (item.command || item.inputSummary) && (
+            <pre
+              className="mono"
+              style={{
+                margin: "0 0 6px",
+                padding: "6px 8px",
+                borderRadius: 5,
+                background: "#020617",
+                fontSize: 11.5,
+                color: "#93c5fd",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              $ {item.command ?? item.inputSummary}
+            </pre>
+          )}
+          {isEdit && renderInlineEditDiff(item.oldText, item.newText)}
+          {!isBash && !isEdit && item.inputJson && (
+            <pre
+              className="mono"
+              style={{
+                margin: "0 0 6px",
+                padding: "6px 8px",
+                borderRadius: 5,
+                background: "#020617",
+                fontSize: 11,
+                color: "#94a3b8",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              {item.inputJson}
+            </pre>
+          )}
+          {item.outputSummary && (
+            <pre
+              className="mono"
+              style={{
+                margin: "6px 0 0",
+                padding: "6px 8px",
+                borderRadius: 5,
+                background: "#020617",
+                fontSize: 11.5,
+                lineHeight: 1.5,
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                color: "#cbd5e1",
+              }}
+            >
+              {item.outputSummary}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SessionTimeline({
   active,
+  taskState,
   events,
   liveSession,
   executions,
   rawLogs,
+  followUpBusy,
+  onFollowUp,
 }: SessionTimelineProps) {
   const [viewMode, setViewMode] = useState<SessionViewMode>("timeline");
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
@@ -238,6 +502,7 @@ export function SessionTimeline({
   const [copiedResume, setCopiedResume] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pinnedBottom, setPinnedBottom] = useState(true);
+  const [followUpText, setFollowUpText] = useState("");
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -288,6 +553,16 @@ export function SessionTimeline({
     await navigator.clipboard.writeText(resumeCmd);
     setCopiedResume(true);
     setTimeout(() => setCopiedResume(false), 1500);
+  };
+
+  const canFollowUp = !active && !followUpBusy;
+
+  const submitFollowUp = async () => {
+    const trimmed = followUpText.trim();
+    if (!trimmed || !canFollowUp) return;
+    await onFollowUp(trimmed);
+    setFollowUpText("");
+    setPinnedBottom(true);
   };
 
   return (
@@ -421,7 +696,7 @@ export function SessionTimeline({
                 </code>
                 {active && (
                   <span style={{ color: "var(--amber)" }}>
-                    Active lease — cancel before resuming manually
+                    Active lease — stop before resuming manually
                   </span>
                 )}
               </div>
@@ -470,7 +745,7 @@ export function SessionTimeline({
         </span>
       </div>
 
-      {/* Body */}
+      {/* Scrollable Session Body */}
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -482,6 +757,7 @@ export function SessionTimeline({
           borderRadius: 8,
           padding: 14,
           color: "#cbd5e1",
+          position: "relative",
         }}
       >
         {viewMode === "raw" ? (
@@ -507,7 +783,7 @@ export function SessionTimeline({
               : "No structured session events recorded for this task."}
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {items.map((item) => {
               if (item.kind === "attempt_header") {
                 return (
@@ -532,6 +808,46 @@ export function SessionTimeline({
                     <span style={{ color: "var(--text-muted)", fontWeight: 400 }}>
                       {new Date(item.timestamp).toLocaleTimeString()}
                     </span>
+                  </div>
+                );
+              }
+
+              if (item.kind === "user") {
+                return (
+                  <div
+                    key={item.key}
+                    style={{
+                      border: "1px solid rgba(56, 189, 248, 0.3)",
+                      background: "rgba(56, 189, 248, 0.08)",
+                      borderRadius: 8,
+                      padding: "10px 12px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        color: "var(--accent-text)",
+                        marginBottom: 4,
+                      }}
+                    >
+                      <User size={12} />
+                      <span>You</span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 13,
+                        lineHeight: 1.55,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        color: "#f8fafc",
+                      }}
+                    >
+                      {item.text}
+                    </div>
                   </div>
                 );
               }
@@ -589,96 +905,18 @@ export function SessionTimeline({
               }
 
               if (item.kind === "tool") {
-                const open = Boolean(expandedTools[item.key]);
                 return (
-                  <div
+                  <ToolCard
                     key={item.key}
-                    style={{
-                      border: "1px solid rgba(148, 163, 184, 0.22)",
-                      borderRadius: 6,
-                      padding: "7px 10px",
-                      background: "rgba(15, 23, 42, 0.55)",
-                      fontSize: 12,
-                    }}
-                  >
-                    <button
-                      onClick={() =>
-                        setExpandedTools((p) => ({
-                          ...p,
-                          [item.key]: !p[item.key],
-                        }))
-                      }
-                      style={{
-                        width: "100%",
-                        background: "transparent",
-                        border: "none",
-                        color: "#e2e8f0",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: 0,
-                        textAlign: "left",
-                      }}
-                    >
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 6,
-                          minWidth: 0,
-                        }}
-                      >
-                        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        <Wrench size={12} style={{ color: "var(--accent-text)" }} />
-                        <strong className="mono" style={{ fontSize: 11.5 }}>
-                          {item.toolName}
-                        </strong>
-                        {item.inputSummary && (
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: 11,
-                              color: "var(--text-muted)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              maxWidth: 420,
-                            }}
-                          >
-                            {item.inputSummary}
-                          </span>
-                        )}
-                      </span>
-                      <span style={{ flexShrink: 0 }}>
-                        {item.ok === undefined ? (
-                          <span style={{ fontSize: 11, color: "var(--amber)" }}>
-                            running
-                          </span>
-                        ) : item.ok ? (
-                          <CheckCircle2 size={13} style={{ color: "var(--green)" }} />
-                        ) : (
-                          <XCircle size={13} style={{ color: "var(--red)" }} />
-                        )}
-                      </span>
-                    </button>
-                    {open && (item.inputSummary || item.outputSummary) && (
-                      <pre
-                        className="mono"
-                        style={{
-                          margin: "8px 0 0",
-                          fontSize: 11.5,
-                          lineHeight: 1.5,
-                          whiteSpace: "pre-wrap",
-                          wordBreak: "break-word",
-                          color: "#cbd5e1",
-                        }}
-                      >
-                        {item.inputSummary ? `Input: ${item.inputSummary}\n` : ""}
-                        {item.outputSummary ? `Output: ${item.outputSummary}` : ""}
-                      </pre>
-                    )}
-                  </div>
+                    item={item}
+                    open={Boolean(expandedTools[item.key])}
+                    onToggle={() =>
+                      setExpandedTools((p) => ({
+                        ...p,
+                        [item.key]: !p[item.key],
+                      }))
+                    }
+                  />
                 );
               }
 
@@ -723,20 +961,7 @@ export function SessionTimeline({
                 );
               }
 
-              return (
-                <div
-                  key={item.key}
-                  style={{
-                    fontSize: 12.5,
-                    lineHeight: 1.55,
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                    color: "#e2e8f0",
-                  }}
-                >
-                  {item.text}
-                </div>
-              );
+              return <MarkdownContent key={item.key} text={item.text} />;
             })}
           </div>
         )}
@@ -749,7 +974,7 @@ export function SessionTimeline({
           style={{
             position: "absolute",
             right: 16,
-            bottom: 16,
+            bottom: 84,
             boxShadow: "var(--shadow-modal)",
           }}
         >
@@ -757,6 +982,58 @@ export function SessionTimeline({
           Jump to live
         </button>
       )}
+
+      {/* Docked Bottom Follow-Up Composer */}
+      <div
+        style={{
+          background: "var(--bg-surface)",
+          border: "1px solid var(--border-default)",
+          borderRadius: 8,
+          padding: "8px 10px",
+          display: "flex",
+          alignItems: "flex-end",
+          gap: 8,
+        }}
+      >
+        <textarea
+          value={followUpText}
+          onChange={(e) => setFollowUpText(e.target.value)}
+          disabled={!canFollowUp}
+          rows={2}
+          placeholder={
+            active
+              ? "Agent is running — stop to send a follow-up…"
+              : taskState === "COMPLETED"
+                ? "Send follow-up instructions to continue in this worktree… (⌘Enter)"
+                : "Send follow-up instructions or feedback… (⌘Enter)"
+          }
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              e.preventDefault();
+              submitFollowUp();
+            }
+          }}
+          style={{
+            flex: 1,
+            background: "transparent",
+            border: "none",
+            outline: "none",
+            resize: "none",
+            fontSize: 12.5,
+            lineHeight: 1.45,
+            color: "var(--text-primary)",
+          }}
+        />
+        <button
+          className="btn btn-primary"
+          disabled={!canFollowUp || !followUpText.trim()}
+          onClick={submitFollowUp}
+          style={{ flexShrink: 0 }}
+        >
+          <Send size={12} />
+          {followUpBusy ? "Sending…" : "Follow Up"}
+        </button>
+      </div>
     </div>
   );
 }

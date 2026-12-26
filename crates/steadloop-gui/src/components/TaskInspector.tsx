@@ -8,8 +8,8 @@ import {
   FileText,
   GitBranch,
   History,
-  MessageSquarePlus,
   Play,
+  RotateCcw,
   Terminal,
   XCircle,
 } from "lucide-react";
@@ -103,9 +103,6 @@ export function TaskInspector({
   const [liveSession, setLiveSession] = useState<LiveSessionSnapshot | null>(null);
   const [executions, setExecutions] = useState<ExecutionRecord[]>([]);
   const [copiedDiff, setCopiedDiff] = useState(false);
-
-  const [requestingChanges, setRequestingChanges] = useState(false);
-  const [feedbackText, setFeedbackText] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
 
   const activeTaskId = task?.id ?? null;
@@ -120,8 +117,6 @@ export function TaskInspector({
     setDiff(null);
     setCheckpoints([]);
     setDetail(null);
-    setRequestingChanges(false);
-    setFeedbackText("");
   }, [activeTaskId]);
 
   // Fetch detail, checkpoints, diff, executions
@@ -372,7 +367,7 @@ export function TaskInspector({
                 onClick={() => runAction(() => api.cancelTask(currentTask.id))}
               >
                 <XCircle size={13} />
-                Cancel
+                Stop
               </button>
             )}
 
@@ -392,30 +387,32 @@ export function TaskInspector({
                   onClick={() => runAction(() => api.cancelTask(currentTask.id))}
                 >
                   <XCircle size={13} />
-                  Cancel
+                  Stop
                 </button>
               </>
             )}
 
+            {(currentTask.state === "FAILED" ||
+              currentTask.state === "CANCELLED") && (
+              <button
+                className="btn btn-primary"
+                disabled={actionBusy}
+                onClick={() => runAction(() => api.resumeTask(currentTask.id))}
+              >
+                <RotateCcw size={13} />
+                Retry
+              </button>
+            )}
+
             {currentTask.state === "REVIEW_REQUIRED" && (
-              <>
-                <button
-                  className="btn"
-                  disabled={actionBusy}
-                  onClick={() => setRequestingChanges((v) => !v)}
-                >
-                  <MessageSquarePlus size={13} />
-                  Request Changes
-                </button>
-                <button
-                  className="btn btn-success"
-                  disabled={actionBusy}
-                  onClick={() => runAction(() => api.approveTask(currentTask.id))}
-                >
-                  <CheckCircle2 size={13} />
-                  Approve & Complete
-                </button>
-              </>
+              <button
+                className="btn btn-success"
+                disabled={actionBusy}
+                onClick={() => runAction(() => api.approveTask(currentTask.id))}
+              >
+                <CheckCircle2 size={13} />
+                Approve & Complete
+              </button>
             )}
           </div>
         </div>
@@ -437,64 +434,6 @@ export function TaskInspector({
           >
             <AlertTriangle size={14} style={{ flexShrink: 0 }} />
             <span>{currentTask.last_error}</span>
-          </div>
-        )}
-
-        {/* Inline Request Changes Feedback Box */}
-        {requestingChanges && currentTask.state === "REVIEW_REQUIRED" && (
-          <div
-            style={{
-              marginTop: 12,
-              padding: 12,
-              borderRadius: 8,
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border-default)",
-            }}
-          >
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-              What should the agent fix or change?
-            </div>
-            <textarea
-              value={feedbackText}
-              onChange={(e) => setFeedbackText(e.target.value)}
-              rows={3}
-              placeholder="Describe the changes needed..."
-              style={{
-                width: "100%",
-                background: "var(--bg-input)",
-                border: "1px solid var(--border-default)",
-                borderRadius: 6,
-                padding: "8px 10px",
-                fontSize: 12.5,
-                resize: "vertical",
-                outline: "none",
-              }}
-            />
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "flex-end",
-                gap: 8,
-                marginTop: 8,
-              }}
-            >
-              <button className="btn" onClick={() => setRequestingChanges(false)}>
-                Dismiss
-              </button>
-              <button
-                className="btn btn-primary"
-                disabled={actionBusy || !feedbackText.trim()}
-                onClick={() =>
-                  runAction(async () => {
-                    await api.requestChanges(currentTask.id, feedbackText.trim());
-                    setRequestingChanges(false);
-                    setFeedbackText("");
-                  })
-                }
-              >
-                Send Feedback & Re-run
-              </button>
-            </div>
           </div>
         )}
       </header>
@@ -557,10 +496,15 @@ export function TaskInspector({
         {tab === "output" && (
           <SessionTimeline
             active={active}
+            taskState={currentTask.state}
             events={events}
             liveSession={liveSession ?? detail?.live_session ?? null}
             executions={executions}
             rawLogs={logs}
+            followUpBusy={actionBusy}
+            onFollowUp={async (msg) => {
+              await runAction(() => api.followUpTask(currentTask.id, msg));
+            }}
           />
         )}
 

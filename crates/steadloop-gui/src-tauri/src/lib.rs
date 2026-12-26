@@ -170,6 +170,19 @@ async fn request_changes(
 }
 
 #[tauri::command]
+async fn follow_up_task(
+    state: State<'_, GuiState>,
+    id: String,
+    message: String,
+) -> Result<TaskRecord, String> {
+    state
+        .client
+        .follow_up_task(&id, &message)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 async fn list_providers(state: State<'_, GuiState>) -> Result<Vec<ProviderHealthRecord>, String> {
     state.client.providers().await.map_err(err_str)
 }
@@ -260,6 +273,7 @@ pub fn run() {
             cancel_task,
             approve_task,
             request_changes,
+            follow_up_task,
             list_providers,
             enable_provider,
             disable_provider,

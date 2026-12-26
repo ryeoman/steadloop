@@ -64,6 +64,8 @@ export const api = {
   approveTask: (id: string) => invoke<TaskRecord>("approve_task", { id }),
   requestChanges: (id: string, feedback: string) =>
     invoke<TaskRecord>("request_changes", { id, feedback }),
+  followUpTask: (id: string, message: string) =>
+    invoke<TaskRecord>("follow_up_task", { id, message }),
 
   listProviders: () => invoke<ProviderHealthRecord[]>("list_providers"),
   enableProvider: (id: string) => invoke<void>("enable_provider", { id }),

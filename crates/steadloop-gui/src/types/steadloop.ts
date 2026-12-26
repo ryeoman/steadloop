@@ -91,11 +91,17 @@ export type AgentEventKind =
   | { type: "phase_changed"; phase: SessionPhase; summary: string }
   | { type: "assistant_delta"; text: string; is_thinking: boolean }
   | { type: "assistant_message"; text: string }
+  | { type: "user_message"; text: string }
   | {
       type: "tool_call_started";
       call_id: string | null;
       tool_name: string;
       input_summary: string;
+      command?: string | null;
+      file_path?: string | null;
+      old_text?: string | null;
+      new_text?: string | null;
+      input_json?: string | null;
     }
   | {
       type: "tool_call_finished";
