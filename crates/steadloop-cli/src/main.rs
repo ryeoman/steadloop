@@ -930,6 +930,7 @@ fn format_event_human(kind: &AgentEventKind) -> String {
             }
         }
         AgentEventKind::AssistantMessage { text } => text.trim_end().to_string(),
+        AgentEventKind::UserMessage { text } => format!("[user] {}", text.trim_end()),
         AgentEventKind::ToolCallStarted {
             tool_name,
             input_summary,

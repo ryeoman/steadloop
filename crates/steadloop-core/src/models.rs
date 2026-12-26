@@ -135,6 +135,7 @@ impl TaskState {
                     ReviewRequired,
                     Completed | Pending | Assigned | Failed | Cancelled
                 )
+                | (Completed | Failed | Cancelled, Pending)
         )
     }
 }
@@ -416,10 +417,23 @@ pub enum AgentEventKind {
     AssistantMessage {
         text: String,
     },
+    UserMessage {
+        text: String,
+    },
     ToolCallStarted {
         call_id: Option<String>,
         tool_name: String,
         input_summary: String,
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        old_text: Option<String>,
+        #[serde(default)]
+        new_text: Option<String>,
+        #[serde(default)]
+        input_json: Option<String>,
     },
     ToolCallFinished {
         call_id: Option<String>,
@@ -456,6 +470,7 @@ impl AgentEventKind {
             AgentEventKind::PhaseChanged { .. } => "phase_changed",
             AgentEventKind::AssistantDelta { .. } => "assistant_delta",
             AgentEventKind::AssistantMessage { .. } => "assistant_message",
+            AgentEventKind::UserMessage { .. } => "user_message",
             AgentEventKind::ToolCallStarted { .. } => "tool_call_started",
             AgentEventKind::ToolCallFinished { .. } => "tool_call_finished",
             AgentEventKind::UsageUpdated { .. } => "usage_updated",

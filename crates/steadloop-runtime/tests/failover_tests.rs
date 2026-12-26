@@ -331,6 +331,11 @@ async fn session_events_persist_across_failover_and_redact_secrets() {
                 call_id: Some("c1".into()),
                 tool_name: "Bash".into(),
                 input_summary: "curl -H 'Authorization: Bearer secret_tok_999'".into(),
+                command: Some("curl -H 'Authorization: Bearer secret_tok_999'".into()),
+                file_path: None,
+                old_text: None,
+                new_text: None,
+                input_json: None,
             },
             AgentEventKind::AssistantDelta {
                 text: "using key sk-ant-api03-verysecret123456".into(),
@@ -350,6 +355,11 @@ async fn session_events_persist_across_failover_and_redact_secrets() {
                 call_id: Some("a1".into()),
                 tool_name: "read_file".into(),
                 input_summary: "README.md".into(),
+                command: None,
+                file_path: Some("README.md".into()),
+                old_text: None,
+                new_text: None,
+                input_json: None,
             },
             AgentEventKind::ToolCallFinished {
                 call_id: Some("a1".into()),

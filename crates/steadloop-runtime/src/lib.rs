@@ -122,7 +122,10 @@ impl RuntimeEngine {
 
     pub fn resume_task(&self, id: &TaskId) -> Result<TaskRecord> {
         let task = self.storage.get_task(id)?;
-        if task.state == TaskState::Blocked {
+        if matches!(
+            task.state,
+            TaskState::Blocked | TaskState::Failed | TaskState::Cancelled
+        ) {
             return self.storage.transition_task(
                 id,
                 TaskState::Pending,
@@ -167,13 +170,48 @@ impl RuntimeEngine {
                 to: TaskState::Pending.to_string(),
             });
         }
-        self.storage.append_task_feedback(id, feedback)?;
+        self.follow_up_task(id, feedback)
+    }
+
+    pub fn follow_up_task(&self, id: &TaskId, message: &str) -> Result<TaskRecord> {
+        let task = self.storage.get_task(id)?;
+        if !matches!(
+            task.state,
+            TaskState::ReviewRequired
+                | TaskState::Completed
+                | TaskState::Blocked
+                | TaskState::Failed
+                | TaskState::Cancelled
+        ) {
+            return Err(SteadloopError::InvalidStateTransition {
+                from: task.state.to_string(),
+                to: TaskState::Pending.to_string(),
+            });
+        }
+        let trimmed = message.trim();
+        self.storage.append_task_feedback(id, trimmed)?;
         let updated =
             self.storage
                 .transition_task(id, TaskState::Pending, None, None, None, false, false)?;
-        self.append_task_log(id, &format!("Changes requested: {}", feedback.trim()));
+        if !trimmed.is_empty() {
+            let clean_text = clean_field(trimmed);
+            let prov = task
+                .assigned_provider
+                .clone()
+                .unwrap_or(ProviderId::ClaudeCode);
+            if let Ok(ev) = self.storage.append_execution_event(
+                id,
+                &ExecutionId::new(),
+                task.attempt_count + 1,
+                &prov,
+                &AgentEventKind::UserMessage { text: clean_text },
+            ) {
+                let _ = self.event_bus.send(ev);
+            }
+            self.append_task_log(id, &format!("Follow-up: {trimmed}"));
+        }
         self.storage
-            .append_audit_log("task_changes_requested", Some(id.as_str()), feedback)?;
+            .append_audit_log("task_follow_up", Some(id.as_str()), trimmed)?;
         Ok(updated)
     }
 
@@ -508,6 +546,24 @@ impl RuntimeEngine {
                 );
             }
 
+            // Emit initial UserMessage once at the start of the session
+            let existing_seq = self.storage.latest_event_seq(task_id).unwrap_or(0);
+            if existing_seq == 0 {
+                let _ = record_and_broadcast_event(
+                    &self.storage,
+                    &self.live_sessions,
+                    &self.event_bus,
+                    task_id,
+                    &exec_id,
+                    task.attempt_count,
+                    &decision.provider,
+                    AgentEventKind::UserMessage {
+                        text: task.prompt.clone(),
+                    },
+                )
+                .await;
+            }
+
             let (event_tx, event_rx) = mpsc::unbounded_channel::<ProviderStreamEvent>();
             let consumer_handle = spawn_event_consumer(
                 self.storage.clone(),
@@ -784,14 +840,27 @@ fn sanitize_event_kind(kind: AgentEventKind) -> AgentEventKind {
         AgentEventKind::AssistantMessage { text } => AgentEventKind::AssistantMessage {
             text: clean_field(&text),
         },
+        AgentEventKind::UserMessage { text } => AgentEventKind::UserMessage {
+            text: clean_field(&text),
+        },
         AgentEventKind::ToolCallStarted {
             call_id,
             tool_name,
             input_summary,
+            command,
+            file_path,
+            old_text,
+            new_text,
+            input_json,
         } => AgentEventKind::ToolCallStarted {
             call_id,
             tool_name: clean_field(&tool_name),
             input_summary: clean_field(&input_summary),
+            command: command.map(|s| clean_field(&s)),
+            file_path: file_path.map(|s| clean_field(&s)),
+            old_text: old_text.map(|s| clean_field(&s)),
+            new_text: new_text.map(|s| clean_field(&s)),
+            input_json: input_json.map(|s| clean_field(&s)),
         },
         AgentEventKind::ToolCallFinished {
             call_id,
@@ -884,6 +953,7 @@ fn apply_event_to_snapshot(snap: &mut LiveSessionSnapshot, event: &AgentEvent) {
                 snap.current_activity = truncate_utf8(trimmed, 120);
             }
         }
+        AgentEventKind::UserMessage { .. } => {}
         AgentEventKind::ToolCallStarted {
             tool_name,
             input_summary,
@@ -1207,6 +1277,25 @@ mod tests {
             .unwrap();
         assert_eq!(requeued.state, TaskState::Pending);
         assert!(requeued.prompt.contains("Fix missing test"));
+
+        // Follow-up also works from Completed state and emits a UserMessage event
+        let completed = engine
+            .approve_task(&create_review_task(&engine).id)
+            .unwrap();
+        assert_eq!(completed.state, TaskState::Completed);
+        let followed = engine
+            .follow_up_task(&completed.id, "Add edge case coverage")
+            .unwrap();
+        assert_eq!(followed.state, TaskState::Pending);
+        assert!(followed.prompt.contains("Add edge case coverage"));
+        let evs = engine
+            .storage
+            .list_execution_events(&completed.id, 0, 10)
+            .unwrap();
+        assert!(evs.iter().any(|e| matches!(
+            &e.kind,
+            AgentEventKind::UserMessage { text } if text == "Add edge case coverage"
+        )));
     }
 
     #[test]

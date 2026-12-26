@@ -1214,6 +1214,11 @@ mod tests {
                     call_id: Some("c1".into()),
                     tool_name: "bash".into(),
                     input_summary: "cargo test".into(),
+                    command: Some("cargo test".into()),
+                    file_path: None,
+                    old_text: None,
+                    new_text: None,
+                    input_json: None,
                 },
             )
             .unwrap();

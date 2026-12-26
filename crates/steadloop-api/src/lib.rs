@@ -69,6 +69,11 @@ pub struct RequestChangesRequest {
     pub feedback: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowUpRequest {
+    pub message: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TaskLogsQuery {
     pub offset: Option<usize>,
@@ -117,6 +122,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/cancel", post(handle_cancel_task))
         .route("/tasks/{id}/approve", post(handle_approve_task))
         .route("/tasks/{id}/request-changes", post(handle_request_changes))
+        .route("/tasks/{id}/follow-up", post(handle_follow_up_task))
         .route("/tasks/{id}/wait", post(handle_wait_task))
         .route("/sessions/active", get(handle_active_sessions))
         .route("/updates/check", get(handle_check_updates))
@@ -482,6 +488,26 @@ async fn handle_request_changes(
     Ok(Json(task))
 }
 
+async fn handle_follow_up_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<FollowUpRequest>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state
+        .engine
+        .follow_up_task(&tid, &req.message)
+        .map_err(map_err)?;
+    let engine = state.engine.clone();
+    let tid_clone = tid.clone();
+    tokio::spawn(async move {
+        if let Err(e) = engine.run_task_to_settlement(&tid_clone).await {
+            tracing::error!(task_id = %tid_clone, error = %e, "follow-up task execution failed");
+        }
+    });
+    Ok(Json(task))
+}
+
 async fn handle_wait_task(
     State(state): State<ApiState>,
     Path(id): Path<String>,
@@ -648,6 +674,16 @@ impl ApiClient {
             &format!("/tasks/{id}/request-changes"),
             &RequestChangesRequest {
                 feedback: feedback.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn follow_up_task(&self, id: &str, message: &str) -> Result<TaskRecord> {
+        self.post_json(
+            &format!("/tasks/{id}/follow-up"),
+            &FollowUpRequest {
+                message: message.to_string(),
             },
         )
         .await

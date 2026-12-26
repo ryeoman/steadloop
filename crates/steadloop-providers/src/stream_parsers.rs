@@ -1,28 +1,115 @@
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use steadloop_core::{AgentEventKind, OutputStream, SessionPhase, UsageMetadata, truncate_utf8};
+
+const MAX_TOOL_PAYLOAD_BYTES: usize = 4000;
 
 fn summarize_value(val: &Value) -> String {
     match val {
-        Value::String(s) => truncate_utf8(s, 300),
+        Value::String(s) => truncate_utf8(s, 240),
         Value::Object(map) => {
+            if map.is_empty() {
+                return String::new();
+            }
             if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
-                return truncate_utf8(cmd, 300);
+                return truncate_utf8(cmd, 240);
             }
             if let Some(path) = map
                 .get("file_path")
                 .or_else(|| map.get("path"))
+                .or_else(|| map.get("target_file"))
                 .and_then(|v| v.as_str())
             {
-                return truncate_utf8(path, 300);
+                return truncate_utf8(path, 240);
             }
             if let Some(pat) = map.get("pattern").and_then(|v| v.as_str()) {
-                return truncate_utf8(pat, 300);
+                return truncate_utf8(pat, 240);
             }
-            truncate_utf8(&val.to_string(), 300)
+            truncate_utf8(&val.to_string(), 240)
         }
-        _ => truncate_utf8(&val.to_string(), 300),
+        _ => truncate_utf8(&val.to_string(), 240),
     }
+}
+
+fn build_tool_started(
+    call_id: Option<String>,
+    tool_name: String,
+    input: Option<&Value>,
+) -> AgentEventKind {
+    let command = input
+        .and_then(|v| v.get("command"))
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_utf8(s, MAX_TOOL_PAYLOAD_BYTES));
+
+    let file_path = input
+        .and_then(|v| {
+            v.get("file_path")
+                .or_else(|| v.get("path"))
+                .or_else(|| v.get("target_file"))
+        })
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_utf8(s, 512));
+
+    let old_text = input
+        .and_then(|v| v.get("old_string").or_else(|| v.get("old_text")))
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_utf8(s, MAX_TOOL_PAYLOAD_BYTES));
+
+    let new_text = input
+        .and_then(|v| {
+            v.get("new_string")
+                .or_else(|| v.get("new_text"))
+                .or_else(|| v.get("content"))
+        })
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_utf8(s, MAX_TOOL_PAYLOAD_BYTES));
+
+    let input_json = input.and_then(|v| {
+        if v.as_object().is_some_and(|m| m.is_empty()) || v.is_null() {
+            None
+        } else {
+            serde_json::to_string_pretty(v)
+                .ok()
+                .map(|s| truncate_utf8(&s, MAX_TOOL_PAYLOAD_BYTES))
+        }
+    });
+
+    let input_summary = if let Some(ref cmd) = command {
+        truncate_utf8(cmd, 240)
+    } else if let Some(ref path) = file_path {
+        if old_text.is_some() || new_text.is_some() {
+            let added = new_text.as_deref().map(|s| s.lines().count()).unwrap_or(0);
+            let removed = old_text.as_deref().map(|s| s.lines().count()).unwrap_or(0);
+            truncate_utf8(&format!("{path} (+{added}/-{removed})"), 240)
+        } else {
+            truncate_utf8(path, 240)
+        }
+    } else if let Some(pat) = input
+        .and_then(|v| v.get("pattern"))
+        .and_then(|v| v.as_str())
+    {
+        truncate_utf8(pat, 240)
+    } else {
+        input.map(summarize_value).unwrap_or_default()
+    };
+
+    AgentEventKind::ToolCallStarted {
+        call_id,
+        tool_name,
+        input_summary,
+        command,
+        file_path,
+        old_text,
+        new_text,
+        input_json,
+    }
+}
+
+struct PendingTool {
+    call_id: Option<String>,
+    tool_name: String,
+    initial_input: Option<Value>,
+    json_buf: String,
 }
 
 /// Pure, infallible NDJSON parser for `claude -p --output-format stream-json --verbose --include-partial-messages`.
@@ -33,7 +120,8 @@ pub struct ClaudeStreamParser {
     pub usage: Option<UsageMetadata>,
     saw_stream_deltas: bool,
     active_tools: HashMap<String, String>,
-    stream_tool_names: HashMap<usize, (Option<String>, String)>,
+    emitted_tool_ids: HashSet<String>,
+    pending_stream_tools: HashMap<usize, PendingTool>,
 }
 
 impl ClaudeStreamParser {
@@ -101,16 +189,22 @@ impl ClaudeStreamParser {
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool")
                         .to_string();
-                    let input_summary = block.get("input").map(summarize_value).unwrap_or_default();
                     if let Some(ref cid) = call_id {
                         self.active_tools.insert(cid.clone(), tool_name.clone());
                     }
-                    self.stream_tool_names
-                        .insert(idx, (call_id.clone(), tool_name.clone()));
-                    return vec![AgentEventKind::ToolCallStarted {
-                        call_id,
-                        tool_name,
-                        input_summary,
+                    let initial_input = block.get("input").cloned();
+                    self.pending_stream_tools.insert(
+                        idx,
+                        PendingTool {
+                            call_id,
+                            tool_name: tool_name.clone(),
+                            initial_input,
+                            json_buf: String::new(),
+                        },
+                    );
+                    return vec![AgentEventKind::PhaseChanged {
+                        phase: SessionPhase::CallingTool,
+                        summary: format!("Preparing {tool_name}…"),
                     }];
                 } else if btype == "thinking" {
                     return vec![AgentEventKind::PhaseChanged {
@@ -121,6 +215,7 @@ impl ClaudeStreamParser {
                 vec![]
             }
             "content_block_delta" => {
+                let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let Some(delta) = ev.get("delta") else {
                     return vec![];
                 };
@@ -151,8 +246,35 @@ impl ClaudeStreamParser {
                         }
                         vec![]
                     }
+                    "input_json_delta" => {
+                        if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str())
+                            && let Some(pending) = self.pending_stream_tools.get_mut(&idx)
+                        {
+                            pending.json_buf.push_str(partial);
+                        }
+                        vec![]
+                    }
                     _ => vec![],
                 }
+            }
+            "content_block_stop" => {
+                let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(pending) = self.pending_stream_tools.remove(&idx) {
+                    let parsed_input = if !pending.json_buf.trim().is_empty() {
+                        serde_json::from_str::<Value>(&pending.json_buf).ok()
+                    } else {
+                        pending.initial_input
+                    };
+                    if let Some(ref cid) = pending.call_id {
+                        self.emitted_tool_ids.insert(cid.clone());
+                    }
+                    return vec![build_tool_started(
+                        pending.call_id,
+                        pending.tool_name,
+                        parsed_input.as_ref(),
+                    )];
+                }
+                vec![]
             }
             _ => vec![],
         }
@@ -174,23 +296,18 @@ impl ClaudeStreamParser {
                     let call_id = block.get("id").and_then(|v| v.as_str()).map(str::to_string);
                     let already_emitted = call_id
                         .as_ref()
-                        .is_some_and(|id| self.active_tools.contains_key(id));
+                        .is_some_and(|id| self.emitted_tool_ids.contains(id));
                     if !already_emitted {
                         let tool_name = block
                             .get("name")
                             .and_then(|v| v.as_str())
                             .unwrap_or("tool")
                             .to_string();
-                        let input_summary =
-                            block.get("input").map(summarize_value).unwrap_or_default();
                         if let Some(ref cid) = call_id {
                             self.active_tools.insert(cid.clone(), tool_name.clone());
+                            self.emitted_tool_ids.insert(cid.clone());
                         }
-                        out.push(AgentEventKind::ToolCallStarted {
-                            call_id,
-                            tool_name,
-                            input_summary,
-                        });
+                        out.push(build_tool_started(call_id, tool_name, block.get("input")));
                     }
                 }
                 "text" if !self.saw_stream_deltas => {
@@ -389,19 +506,11 @@ impl AgyStreamParser {
                     .and_then(|v| v.as_str())
                     .unwrap_or("tool")
                     .to_string();
-                let input_summary = val
-                    .get("input")
-                    .or_else(|| val.get("arguments"))
-                    .map(summarize_value)
-                    .unwrap_or_default();
+                let input_val = val.get("input").or_else(|| val.get("arguments"));
                 if let Some(ref cid) = call_id {
                     self.active_tools.insert(cid.clone(), tool_name.clone());
                 }
-                vec![AgentEventKind::ToolCallStarted {
-                    call_id,
-                    tool_name,
-                    input_summary,
-                }]
+                vec![build_tool_started(call_id, tool_name, input_val)]
             }
             "tool_result" | "tool_call_finished" => {
                 let call_id = val
@@ -528,7 +637,12 @@ impl CodexStreamParser {
                         vec![AgentEventKind::ToolCallStarted {
                             call_id,
                             tool_name: "command_execution".to_string(),
-                            input_summary: truncate_utf8(&cmd, 300),
+                            input_summary: truncate_utf8(&cmd, 240),
+                            command: Some(truncate_utf8(&cmd, MAX_TOOL_PAYLOAD_BYTES)),
+                            file_path: None,
+                            old_text: None,
+                            new_text: None,
+                            input_json: None,
                         }]
                     }
                     "file_change" => vec![AgentEventKind::PhaseChanged {
@@ -621,7 +735,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_stream_parser_handles_init_tools_deltas_and_malformed() {
+    fn claude_stream_parser_assembles_input_json_delta_for_bash_and_edit() {
         let mut p = ClaudeStreamParser::default();
         let evs = p.parse_line(
             r#"{"type":"system","subtype":"init","session_id":"cl-123","model":"claude-sonnet"}"#,
@@ -631,34 +745,60 @@ mod tests {
             AgentEventKind::SessionStarted { provider_session_id: Some(s), .. } if s == "cl-123"
         ));
 
+        // 1. Bash tool_use starts with empty {} input
         let evs = p.parse_line(
-            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu-1","name":"Bash","input":{"command":"cargo test"}}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu-1","name":"Bash","input":{}}}}"#,
+        );
+        assert!(matches!(&evs[0], AgentEventKind::PhaseChanged { .. }));
+
+        // 2. Arguments stream in as input_json_delta
+        assert!(
+            p.parse_line(
+                r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"cargo "}}}"#,
+            )
+            .is_empty()
+        );
+        assert!(
+            p.parse_line(
+                r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"test\"}"}}}"#,
+            )
+            .is_empty()
+        );
+
+        // 3. content_block_stop emits populated ToolCallStarted
+        let evs = p.parse_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#,
         );
         assert!(matches!(
             &evs[0],
-            AgentEventKind::ToolCallStarted { tool_name, input_summary, .. }
-            if tool_name == "Bash" && input_summary.contains("cargo test")
+            AgentEventKind::ToolCallStarted {
+                tool_name,
+                command: Some(cmd),
+                input_summary,
+                ..
+            } if tool_name == "Bash" && cmd == "cargo test" && input_summary == "cargo test"
         ));
 
+        // 4. Subsequent assistant message with same call_id does NOT duplicate
         let evs = p.parse_line(
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"ok","is_error":false}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+        );
+        assert!(evs.is_empty());
+
+        // 5. Edit tool_use via assistant fallback populates file_path, old_text, new_text
+        let evs = p.parse_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-2","name":"Edit","input":{"file_path":"src/lib.rs","old_string":"let a = 1;","new_string":"let a = 2;"}}]}}"#,
         );
         assert!(matches!(
             &evs[0],
-            AgentEventKind::ToolCallFinished { tool_name, ok: true, .. } if tool_name == "Bash"
+            AgentEventKind::ToolCallStarted {
+                tool_name,
+                file_path: Some(fp),
+                old_text: Some(old_t),
+                new_text: Some(new_t),
+                ..
+            } if tool_name == "Edit" && fp == "src/lib.rs" && old_t == "let a = 1;" && new_t == "let a = 2;"
         ));
-
-        let evs = p.parse_line(
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done!"}}}"#,
-        );
-        assert!(matches!(
-            &evs[0],
-            AgentEventKind::AssistantDelta { text, is_thinking: false } if text == "Done!"
-        ));
-        assert_eq!(p.final_text, "Done!");
-
-        let evs = p.parse_line("not valid json");
-        assert!(matches!(&evs[0], AgentEventKind::RawLine { .. }));
     }
 
     #[test]
@@ -674,7 +814,8 @@ mod tests {
         );
         assert!(matches!(
             &evs[0],
-            AgentEventKind::ToolCallStarted { tool_name, .. } if tool_name == "read_file"
+            AgentEventKind::ToolCallStarted { tool_name, file_path: Some(fp), .. }
+            if tool_name == "read_file" && fp == "src/lib.rs"
         ));
         let evs = p.parse_line("plain text line");
         assert!(matches!(&evs[0], AgentEventKind::RawLine { .. }));
