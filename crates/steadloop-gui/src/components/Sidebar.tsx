@@ -1,5 +1,7 @@
 import {
   Activity,
+  Bell,
+  BellOff,
   ChevronDown,
   ChevronRight,
   FolderGit2,
@@ -23,6 +25,11 @@ import type {
   ThemeMode,
   UpdateInfo,
 } from "../types/steadloop";
+import {
+  isNotificationsEnabled,
+  requestNotificationPermissionIfNeeded,
+  setNotificationsEnabled,
+} from "../utils/notifications";
 import { isTaskActive } from "./TaskList";
 import { SteadloopMark } from "./SteadloopMark";
 
@@ -87,6 +94,25 @@ export function Sidebar({
   onOpenUpdates,
 }: SidebarProps) {
   const [expandedRepos, setExpandedRepos] = useState<Record<string, boolean>>({});
+  const [notificationsOn, setNotificationsOn] = useState<boolean>(() =>
+    isNotificationsEnabled(),
+  );
+
+  const handleToggleNotifications = async () => {
+    if (notificationsOn) {
+      setNotificationsEnabled(false);
+      setNotificationsOn(false);
+      return;
+    }
+    const granted = await requestNotificationPermissionIfNeeded();
+    if (granted) {
+      setNotificationsEnabled(true);
+      setNotificationsOn(true);
+    } else {
+      setNotificationsEnabled(false);
+      setNotificationsOn(false);
+    }
+  };
   const visibleTasks = tasks.filter((t) => showArchived || !t.archived_at);
   const countForProject = (repoPath: string) =>
     visibleTasks.filter((t) => t.repo_path === repoPath).length;
@@ -568,6 +594,42 @@ export function Sidebar({
               {p.provider}
             </button>
           ))}
+        </div>
+
+        {/* Desktop Notifications Opt-In */}
+        <div
+          style={{
+            marginTop: 10,
+            paddingTop: 8,
+            borderTop: "1px solid var(--border-subtle)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            fontSize: 11,
+            color: "var(--text-secondary)",
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            {notificationsOn ? <Bell size={11} /> : <BellOff size={11} />}
+            Desktop Notifications
+          </span>
+          <button
+            role="switch"
+            aria-checked={notificationsOn}
+            onClick={() => void handleToggleNotifications()}
+            style={{
+              borderRadius: 999,
+              padding: "2px 8px",
+              fontSize: 10.5,
+              fontWeight: 600,
+              border: "1px solid var(--border-subtle)",
+              background: notificationsOn ? "var(--accent)" : "var(--bg-panel)",
+              color: notificationsOn ? "var(--accent-fg)" : "var(--text-muted)",
+            }}
+            title="Opt in to OS notifications when tasks need review, block, or fail while unfocused"
+          >
+            {notificationsOn ? "On" : "Off"}
+          </button>
         </div>
 
         {/* Version & Update Status */}

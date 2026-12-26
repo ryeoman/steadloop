@@ -1,6 +1,12 @@
 import { useEffect } from "react";
 import { X } from "lucide-react";
-import type { TaskRecord } from "../../types/steadloop";
+import type {
+  AgentEvent,
+  LiveSessionSnapshot,
+  ProviderHealthRecord,
+  StreamMode,
+  TaskRecord,
+} from "../../types/steadloop";
 import { TaskInspector } from "../TaskInspector";
 
 export type InspectorTab = "output" | "diff" | "checkpoints" | "prompt";
@@ -8,6 +14,11 @@ export type InspectorTab = "output" | "diff" | "checkpoints" | "prompt";
 interface InspectorDrawerProps {
   task: TaskRecord | null;
   initialTab: InspectorTab;
+  streamMode?: StreamMode;
+  streamEvents?: AgentEvent[];
+  liveSessionFromStream?: LiveSessionSnapshot | null;
+  providers?: ProviderHealthRecord[];
+  resyncNonce?: number;
   onClose: () => void;
   onTaskUpdated: () => void;
   onError: (msg: string) => void;
@@ -18,6 +29,11 @@ interface InspectorDrawerProps {
 export function InspectorDrawer({
   task,
   initialTab,
+  streamMode,
+  streamEvents,
+  liveSessionFromStream,
+  providers,
+  resyncNonce,
   onClose,
   onTaskUpdated,
   onError,
@@ -69,6 +85,11 @@ export function InspectorDrawer({
         <TaskInspector
           task={task}
           initialTab={initialTab}
+          streamMode={streamMode}
+          streamEvents={streamEvents}
+          liveSessionFromStream={liveSessionFromStream}
+          providers={providers}
+          resyncNonce={resyncNonce}
           onTaskUpdated={onTaskUpdated}
           onError={onError}
           onArchiveToggle={onArchiveToggle}

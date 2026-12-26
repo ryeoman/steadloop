@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   LayoutGrid,
@@ -9,6 +9,8 @@ import {
 import type {
   LiveSessionSnapshot,
   ProviderHealthRecord,
+  StreamMode,
+  StreamStateSnapshot,
   TaskRecord,
 } from "../../types/steadloop";
 
@@ -17,6 +19,7 @@ export type ViewMode = "canvas" | "list";
 interface TopFleetBarProps {
   daemonOnline: boolean;
   daemonChecking: boolean;
+  streamState: StreamStateSnapshot;
   tasks: TaskRecord[];
   providers: ProviderHealthRecord[];
   activeSessions: Record<string, LiveSessionSnapshot>;
@@ -36,18 +39,39 @@ function providerDot(p: ProviderHealthRecord): string {
   return "var(--red)";
 }
 
-function formatCooldown(iso: string | null): string | null {
+function formatCooldown(iso: string | null, nowMs: number): string | null {
   if (!iso) return null;
-  const diff = new Date(iso).getTime() - Date.now();
+  const diff = new Date(iso).getTime() - nowMs;
   if (diff <= 0) return null;
   const secs = Math.ceil(diff / 1000);
   const mins = Math.floor(secs / 60);
   return mins > 0 ? `${mins}m ${secs % 60}s` : `${secs}s`;
 }
 
+function transportLabel(mode: StreamMode, daemonOnline: boolean): {
+  label: string;
+  color: string;
+} {
+  if (!daemonOnline && mode === "offline") {
+    return { label: "Offline", color: "var(--red)" };
+  }
+  switch (mode) {
+    case "live":
+      return { label: "Live", color: "var(--green)" };
+    case "polling_fallback":
+      return { label: "Polling", color: "var(--amber)" };
+    case "reconnecting":
+    case "connecting":
+      return { label: "Reconnecting", color: "var(--amber)" };
+    case "offline":
+      return { label: "Offline", color: "var(--red)" };
+  }
+}
+
 export function TopFleetBar({
   daemonOnline,
   daemonChecking,
+  streamState,
   tasks,
   providers,
   activeSessions,
@@ -59,6 +83,29 @@ export function TopFleetBar({
   onReconnectDaemon,
   onOpenProviders,
 }: TopFleetBarProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const enabledProviders = useMemo(
+    () => providers.filter((p) => !p.manually_disabled),
+    [providers],
+  );
+
+  const hasActiveCooldown = useMemo(() => {
+    const now = Date.now();
+    return enabledProviders.some(
+      (p) => p.cooldown_until && new Date(p.cooldown_until).getTime() > now,
+    );
+  }, [enabledProviders]);
+
+  useEffect(() => {
+    if (!hasActiveCooldown) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hasActiveCooldown]);
+
   const nonArchived = useMemo(
     () => tasks.filter((t) => !t.archived_at),
     [tasks],
@@ -81,10 +128,24 @@ export function TopFleetBar({
       ).length,
     [nonArchived],
   );
+  const waitingCount = useMemo(
+    () =>
+      nonArchived.filter(
+        (t) =>
+          t.state === "BLOCKED" &&
+          (t.blocked_reason === "cooldown_waiting" ||
+            t.blocked_reason === "no_available_provider"),
+      ).length,
+    [nonArchived],
+  );
   const needsYouCount = useMemo(
     () =>
       nonArchived.filter(
-        (t) => t.state === "REVIEW_REQUIRED" || t.state === "BLOCKED",
+        (t) =>
+          t.state === "REVIEW_REQUIRED" ||
+          (t.state === "BLOCKED" &&
+            t.blocked_reason !== "cooldown_waiting" &&
+            t.blocked_reason !== "no_available_provider"),
       ).length,
     [nonArchived],
   );
@@ -101,7 +162,6 @@ export function TopFleetBar({
     return counts;
   }, [activeSessions]);
 
-  const enabledProviders = providers.filter((p) => !p.manually_disabled);
   const allProvidersPaused =
     enabledProviders.length > 0 &&
     enabledProviders.every(
@@ -113,11 +173,13 @@ export function TopFleetBar({
       .map((p) => p.cooldown_until)
       .filter((c): c is string => Boolean(c))
       .map((c) => new Date(c).getTime())
-      .filter((t) => t > Date.now())
+      .filter((t) => t > nowMs)
       .sort((a, b) => a - b);
     if (!future.length) return null;
-    return formatCooldown(new Date(future[0]).toISOString());
-  }, [enabledProviders]);
+    return formatCooldown(new Date(future[0]).toISOString(), nowMs);
+  }, [enabledProviders, nowMs]);
+
+  const transport = transportLabel(streamState.mode, daemonOnline);
 
   return (
     <>
@@ -135,9 +197,15 @@ export function TopFleetBar({
           <button
             onClick={onReconnectDaemon}
             className="fleet-stat-pill"
-            title={daemonOnline ? "Daemon online" : "Click to start daemon"}
+            title={
+              streamState.last_error
+                ? `${transport.label}: ${streamState.last_error}`
+                : daemonOnline
+                  ? `Stream: ${transport.label} (click to reconnect)`
+                  : "Click to start daemon"
+            }
           >
-            {daemonChecking ? (
+            {daemonChecking || streamState.mode === "reconnecting" ? (
               <RefreshCw size={11} className="pulse-dot" />
             ) : (
               <span
@@ -145,17 +213,11 @@ export function TopFleetBar({
                   width: 7,
                   height: 7,
                   borderRadius: "50%",
-                  background: daemonOnline ? "var(--green)" : "var(--amber)",
+                  background: transport.color,
                 }}
               />
             )}
-            <span>
-              {daemonChecking
-                ? "Starting"
-                : daemonOnline
-                  ? "Online"
-                  : "Offline"}
-            </span>
+            <span>{daemonChecking ? "Starting" : transport.label}</span>
           </button>
 
           <div
@@ -175,6 +237,17 @@ export function TopFleetBar({
             <span className="fleet-stat-pill">
               <strong>{queuedCount}</strong> queued/handoff
             </span>
+            {waitingCount > 0 && (
+              <span
+                className="fleet-stat-pill"
+                title="Tasks waiting for provider cooldown or availability (auto-resumable)"
+              >
+                <strong style={{ color: "var(--amber)" }}>
+                  {waitingCount}
+                </strong>{" "}
+                Waiting ({waitingCount})
+              </span>
+            )}
             <span className="fleet-stat-pill">
               <strong style={{ color: "var(--amber)" }}>
                 {needsYouCount}
@@ -208,7 +281,7 @@ export function TopFleetBar({
         <div className="fleet-group">
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             {providers.map((p) => {
-              const cd = formatCooldown(p.cooldown_until);
+              const cd = formatCooldown(p.cooldown_until, nowMs);
               const active = activeByProvider[p.provider] ?? 0;
               return (
                 <button
@@ -268,7 +341,7 @@ export function TopFleetBar({
                 background:
                   viewMode === "canvas" ? "var(--accent)" : "transparent",
                 color:
-                  viewMode === "canvas" ? "#ffffff" : "var(--text-secondary)",
+                  viewMode === "canvas" ? "var(--accent-fg)" : "var(--text-secondary)",
               }}
             >
               <LayoutGrid size={12} />
@@ -288,7 +361,7 @@ export function TopFleetBar({
                 background:
                   viewMode === "list" ? "var(--accent)" : "transparent",
                 color:
-                  viewMode === "list" ? "#ffffff" : "var(--text-secondary)",
+                  viewMode === "list" ? "var(--accent-fg)" : "var(--text-secondary)",
               }}
             >
               <List size={12} />
