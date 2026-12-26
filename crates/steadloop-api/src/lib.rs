@@ -302,11 +302,7 @@ async fn handle_task_diff(
             full_diff: String::new(),
         }));
     };
-    let diff = state
-        .engine
-        .worktrees
-        .full_diff(wt_path)
-        .map_err(map_err)?;
+    let diff = state.engine.worktrees.full_diff(wt_path).map_err(map_err)?;
     Ok(Json(diff))
 }
 
@@ -497,7 +493,8 @@ impl ApiClient {
     }
 
     pub async fn task_logs(&self, id: &str, offset: usize) -> Result<TaskLogsResponse> {
-        self.get_json(&format!("/tasks/{id}/logs?offset={offset}")).await
+        self.get_json(&format!("/tasks/{id}/logs?offset={offset}"))
+            .await
     }
 
     pub async fn approve_task(&self, id: &str) -> Result<TaskRecord> {
@@ -655,7 +652,15 @@ mod tests {
         // Transition to ReviewRequired and approve
         engine
             .storage
-            .transition_task(&task.id, TaskState::Assigned, None, None, None, false, false)
+            .transition_task(
+                &task.id,
+                TaskState::Assigned,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
             .unwrap();
         engine
             .storage

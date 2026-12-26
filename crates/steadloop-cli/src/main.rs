@@ -254,9 +254,7 @@ async fn main() -> Result<()> {
                     .unwrap_or(false)
             } else {
                 false
-            } || std::process::Command::new("steadloop-gui")
-                .spawn()
-                .is_ok();
+            } || std::process::Command::new("steadloop-gui").spawn().is_ok();
             if !launched {
                 println!(
                     "Steadloop GUI app was not found.\nRun in dev mode with: npm --prefix crates/steadloop-gui run tauri dev"

@@ -101,6 +101,9 @@ pub async fn ensure_daemon_running(client: &ApiClient) -> EnsureDaemonResult {
         online: false,
         cli_found: true,
         cli_path: Some(cli.display().to_string()),
-        message: Some("Spawned `steadloop daemon start`, but daemon is still starting or unreachable.".to_string()),
+        message: Some(
+            "Spawned `steadloop daemon start`, but daemon is still starting or unreachable."
+                .to_string(),
+        ),
     }
 }

@@ -58,10 +58,7 @@ async fn add_project(
 #[tauri::command]
 async fn remove_project(state: State<'_, GuiState>, id: String) -> Result<bool, String> {
     let val = state.client.remove_project(&id).await.map_err(err_str)?;
-    Ok(val
-        .get("removed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true))
+    Ok(val.get("removed").and_then(|v| v.as_bool()).unwrap_or(true))
 }
 
 #[tauri::command]
@@ -147,9 +144,7 @@ async fn request_changes(
 }
 
 #[tauri::command]
-async fn list_providers(
-    state: State<'_, GuiState>,
-) -> Result<Vec<ProviderHealthRecord>, String> {
+async fn list_providers(state: State<'_, GuiState>) -> Result<Vec<ProviderHealthRecord>, String> {
     state.client.providers().await.map_err(err_str)
 }
 

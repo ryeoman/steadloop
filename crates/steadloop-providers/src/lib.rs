@@ -411,10 +411,7 @@ impl AgentProvider for AntigravityAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        let out = Command::new(&self.binary)
-            .arg("models")
-            .output()
-            .await;
+        let out = Command::new(&self.binary).arg("models").output().await;
         match out {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);

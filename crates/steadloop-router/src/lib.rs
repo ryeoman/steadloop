@@ -1,9 +1,9 @@
 use chrono::Utc;
+use std::collections::HashMap;
 use steadloop_core::{
     AgentRole, ModelProfileConfig, ProviderHealthRecord, ProviderId, Result, RoutingPolicy,
     SteadloopError, TaskComplexity, TaskRecord,
 };
-use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct RouteDecision {
@@ -122,10 +122,14 @@ impl TaskRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use steadloop_core::{EffortLevel, ProviderState, TaskId, TaskState};
     use std::path::PathBuf;
+    use steadloop_core::{EffortLevel, ProviderState, TaskId, TaskState};
 
-    fn dummy_task(role: AgentRole, complexity: TaskComplexity, policy: RoutingPolicy) -> TaskRecord {
+    fn dummy_task(
+        role: AgentRole,
+        complexity: TaskComplexity,
+        policy: RoutingPolicy,
+    ) -> TaskRecord {
         let now = Utc::now();
         TaskRecord {
             id: TaskId::new(),

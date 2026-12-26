@@ -131,7 +131,10 @@ impl TaskState {
                 | (Checkpointing, Handoff | Blocked | Failed | Cancelled)
                 | (Handoff, Assigned | Blocked | Cancelled | Failed)
                 | (Blocked, Pending | Handoff | Cancelled | Failed)
-                | (ReviewRequired, Completed | Pending | Assigned | Failed | Cancelled)
+                | (
+                    ReviewRequired,
+                    Completed | Pending | Assigned | Failed | Cancelled
+                )
         )
     }
 }

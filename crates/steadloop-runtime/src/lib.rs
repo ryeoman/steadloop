@@ -145,15 +145,9 @@ impl RuntimeEngine {
             });
         }
         self.storage.append_task_feedback(id, feedback)?;
-        let updated = self.storage.transition_task(
-            id,
-            TaskState::Pending,
-            None,
-            None,
-            None,
-            false,
-            false,
-        )?;
+        let updated =
+            self.storage
+                .transition_task(id, TaskState::Pending, None, None, None, false, false)?;
         self.append_task_log(id, &format!("Changes requested: {}", feedback.trim()));
         self.storage
             .append_audit_log("task_changes_requested", Some(id.as_str()), feedback)?;
@@ -465,7 +459,10 @@ impl RuntimeEngine {
             if result.status == ExecutionStatus::Succeeded {
                 self.append_task_log(
                     task_id,
-                    &format!("Attempt succeeded ({}). Entering ReviewRequired.", result.model),
+                    &format!(
+                        "Attempt succeeded ({}). Entering ReviewRequired.",
+                        result.model
+                    ),
                 );
                 return self.storage.transition_task(
                     task_id,
