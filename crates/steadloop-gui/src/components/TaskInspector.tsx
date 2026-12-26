@@ -140,8 +140,11 @@ export function TaskInspector({
     }
   }, [activeTaskId, initialTab]);
 
-  // Reset per-task display state when switching tasks (keep maxKnownSeqRef per task)
+  // Reset per-task display state when switching tasks; seed cursor at 0 since events are cleared
   useEffect(() => {
+    if (activeTaskId) {
+      maxKnownSeqRef.current.set(activeTaskId, 0);
+    }
     setLogs("");
     setLogOffset(0);
     setEvents([]);
