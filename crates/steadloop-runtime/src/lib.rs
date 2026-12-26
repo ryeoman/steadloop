@@ -1,13 +1,17 @@
+pub mod event_hub;
+
 use chrono::Utc;
+use event_hub::{EventHub, SubscriptionInit};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use steadloop_core::{
     AgentEvent, AgentEventKind, Checkpoint, CheckpointId, ExecutionId, ExecutionRecord,
-    ExecutionStatus, FailureKind, LiveSessionSnapshot, ProviderHealthRecord, ProviderId,
-    ProviderState, Result, SessionPhase, SteadloopConfig, SteadloopError, TaskId, TaskRecord,
-    TaskSpec, TaskState, UsageMetadata, redact_secrets, truncate_utf8,
+    ExecutionStatus, FailureKind, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord,
+    ProviderId, ProviderState, Result, SessionPhase, SteadloopConfig, SteadloopError,
+    StreamPayload, SyncSnapshot, TaskConflictInfo, TaskId, TaskRecord, TaskSpec, TaskState,
+    UsageMetadata, redact_secrets, truncate_utf8,
 };
 use steadloop_providers::{AgentProvider, ExecutionRequest, ProviderStreamEvent};
 use steadloop_router::TaskRouter;
@@ -20,9 +24,11 @@ pub struct RuntimeEngine {
     pub storage: Storage,
     pub worktrees: WorktreeManager,
     pub router: TaskRouter,
+    pub event_hub: EventHub,
     providers: HashMap<ProviderId, Arc<dyn AgentProvider>>,
     worker_id: String,
     worktree_lock: tokio::sync::Mutex<()>,
+    commit_publish_lock: std::sync::Mutex<()>,
     live_sessions: Arc<RwLock<HashMap<TaskId, LiveSessionSnapshot>>>,
     event_bus: broadcast::Sender<AgentEvent>,
 }
@@ -45,15 +51,18 @@ impl RuntimeEngine {
             map.insert(p.id(), p);
         }
         let router = TaskRouter::with_models(config.models.clone());
+        let event_hub = EventHub::new(config.sse_ring_buffer_size.max(1));
         let (event_bus, _) = broadcast::channel(512);
         Self {
             config,
             storage,
             worktrees: WorktreeManager::new(),
             router,
+            event_hub,
             providers: map,
             worker_id: format!("steadloopd-{}", std::process::id()),
             worktree_lock: tokio::sync::Mutex::new(()),
+            commit_publish_lock: std::sync::Mutex::new(()),
             live_sessions: Arc::new(RwLock::new(HashMap::new())),
             event_bus,
         }
@@ -61,6 +70,10 @@ impl RuntimeEngine {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
         self.event_bus.subscribe()
+    }
+
+    pub fn subscribe_stream_from(&self, last_event_id: Option<&str>) -> SubscriptionInit {
+        self.event_hub.subscribe_from(last_event_id)
     }
 
     pub async fn get_live_session(&self, task_id: &TaskId) -> Option<LiveSessionSnapshot> {
@@ -82,18 +95,53 @@ impl RuntimeEngine {
             let mut fresh = provider.health().await;
             if let Some(existing) = self.storage.get_provider_health(pid)? {
                 fresh.manually_disabled = existing.manually_disabled;
-                if existing.state == ProviderState::RateLimited
+                if existing.manually_disabled {
+                    fresh.state = ProviderState::Unavailable;
+                } else if existing.state == ProviderState::RateLimited
                     && let Some(until) = existing.cooldown_until
                     && until > Utc::now()
                 {
                     fresh.state = ProviderState::RateLimited;
                     fresh.cooldown_until = Some(until);
+                    fresh.last_error = existing.last_error.clone();
+                } else if existing.state == ProviderState::AuthRequired {
+                    fresh.state = ProviderState::AuthRequired;
+                    fresh.authenticated = false;
+                    fresh.last_error = existing.last_error.clone();
+                } else if existing.state == ProviderState::Unavailable
+                    && existing
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| !e.is_empty())
+                {
+                    fresh.state = ProviderState::Unavailable;
+                    fresh.last_error = existing.last_error.clone();
                 }
             }
             self.storage.upsert_provider_health(&fresh)?;
             out.push(fresh);
         }
+        let all_health = self.storage.list_provider_health()?;
+        self.event_hub
+            .publish(StreamPayload::ProviderHealthUpdated(all_health));
         Ok(out)
+    }
+
+    pub async fn reset_provider_health(&self, pid: &ProviderId) -> Result<ProviderHealthRecord> {
+        let mut fresh = if let Some(provider) = self.providers.get(pid) {
+            provider.health().await
+        } else {
+            ProviderHealthRecord::unknown(pid.clone())
+        };
+        fresh.manually_disabled = false;
+        fresh.cooldown_until = None;
+        fresh.last_error = None;
+        fresh.consecutive_failures = 0;
+        self.storage.upsert_provider_health(&fresh)?;
+        let all_health = self.storage.list_provider_health()?;
+        self.event_hub
+            .publish(StreamPayload::ProviderHealthUpdated(all_health));
+        Ok(fresh)
     }
 
     pub fn set_provider_disabled(&self, pid: &ProviderId, disabled: bool) -> Result<()> {
@@ -104,19 +152,96 @@ impl RuntimeEngine {
         record.manually_disabled = disabled;
         if disabled {
             record.state = ProviderState::Unavailable;
+        } else {
+            record.last_error = None;
+            record.cooldown_until = None;
+            record.consecutive_failures = 0;
+            if matches!(
+                record.state,
+                ProviderState::Unavailable | ProviderState::AuthRequired
+            ) {
+                record.state = if record.authenticated {
+                    ProviderState::Available
+                } else {
+                    ProviderState::Unknown
+                };
+            }
         }
-        self.storage.upsert_provider_health(&record)
+        self.storage.upsert_provider_health(&record)?;
+        let all_health = self.storage.list_provider_health()?;
+        self.event_hub
+            .publish(StreamPayload::ProviderHealthUpdated(all_health));
+        Ok(())
+    }
+
+    fn should_emit_conflicts_for_state(state: TaskState) -> bool {
+        state.is_terminal()
+            || matches!(
+                state,
+                TaskState::ReviewRequired | TaskState::Handoff | TaskState::Blocked
+            )
+    }
+
+    fn publish_conflicts_updated(&self) {
+        if let Ok(conflicts) = self.compute_task_conflicts() {
+            self.event_hub
+                .publish(StreamPayload::ConflictsUpdated(conflicts));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition_and_publish(
+        &self,
+        id: &TaskId,
+        new_state: TaskState,
+        provider: Option<&ProviderId>,
+        model: Option<&str>,
+        error: Option<&str>,
+        increment_attempt: bool,
+        increment_handoff: bool,
+    ) -> Result<TaskRecord> {
+        let updated = {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            let updated = self.storage.transition_task(
+                id,
+                new_state,
+                provider,
+                model,
+                error,
+                increment_attempt,
+                increment_handoff,
+            )?;
+            self.event_hub
+                .publish(StreamPayload::TaskUpdated(updated.clone()));
+            updated
+        };
+        if Self::should_emit_conflicts_for_state(updated.state) {
+            self.publish_conflicts_updated();
+        }
+        Ok(updated)
     }
 
     pub fn submit_task(&self, spec: &TaskSpec) -> Result<TaskRecord> {
-        let task = self.storage.create_task(spec)?;
-        self.storage
-            .append_audit_log("task_submitted", Some(task.id.as_str()), &task.title)?;
+        let task = {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            let task = self.storage.create_task(spec)?;
+            self.storage
+                .append_audit_log("task_submitted", Some(task.id.as_str()), &task.title)?;
+            self.event_hub
+                .publish(StreamPayload::TaskUpdated(task.clone()));
+            task
+        };
         Ok(task)
     }
 
     pub fn cancel_task(&self, id: &TaskId) -> Result<TaskRecord> {
-        self.storage.transition_task(
+        self.transition_and_publish(
             id,
             TaskState::Cancelled,
             None,
@@ -133,7 +258,7 @@ impl RuntimeEngine {
             task.state,
             TaskState::Blocked | TaskState::Failed | TaskState::Cancelled
         ) {
-            return self.storage.transition_task(
+            return self.transition_and_publish(
                 id,
                 TaskState::Pending,
                 None,
@@ -154,7 +279,7 @@ impl RuntimeEngine {
                 to: TaskState::Completed.to_string(),
             });
         }
-        let updated = self.storage.transition_task(
+        let updated = self.transition_and_publish(
             id,
             TaskState::Completed,
             None,
@@ -198,8 +323,7 @@ impl RuntimeEngine {
         let trimmed = message.trim();
         self.storage.append_task_feedback(id, trimmed)?;
         let updated =
-            self.storage
-                .transition_task(id, TaskState::Pending, None, None, None, false, false)?;
+            self.transition_and_publish(id, TaskState::Pending, None, None, None, false, false)?;
         if !trimmed.is_empty() {
             let clean_text = clean_field(trimmed);
             let prov = task
@@ -213,13 +337,186 @@ impl RuntimeEngine {
                 &prov,
                 &AgentEventKind::UserMessage { text: clean_text },
             ) {
-                let _ = self.event_bus.send(ev);
+                let _ = self.event_bus.send(ev.clone());
+                self.event_hub.publish(StreamPayload::AgentEvent(ev));
             }
             self.append_task_log(id, &format!("Follow-up: {trimmed}"));
         }
         self.storage
             .append_audit_log("task_follow_up", Some(id.as_str()), trimmed)?;
         Ok(updated)
+    }
+
+    pub fn archive_task(&self, id: &TaskId) -> Result<TaskRecord> {
+        let task = {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            let task = self.storage.set_task_archived(id, Some(Utc::now()))?;
+            self.event_hub
+                .publish(StreamPayload::TaskUpdated(task.clone()));
+            task
+        };
+        self.publish_conflicts_updated();
+        Ok(task)
+    }
+
+    pub fn unarchive_task(&self, id: &TaskId) -> Result<TaskRecord> {
+        let task = {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            let task = self.storage.set_task_archived(id, None)?;
+            self.event_hub
+                .publish(StreamPayload::TaskUpdated(task.clone()));
+            task
+        };
+        self.publish_conflicts_updated();
+        Ok(task)
+    }
+
+    pub fn add_project(
+        &self,
+        name: &str,
+        repo_path: &Path,
+        default_branch: Option<&str>,
+    ) -> Result<ProjectRecord> {
+        let _guard = self
+            .commit_publish_lock
+            .lock()
+            .expect("commit_publish_lock poisoned");
+        let proj = self
+            .storage
+            .add_project(name, repo_path, default_branch)?;
+        self.event_hub
+            .publish(StreamPayload::ProjectUpdated(proj.clone()));
+        Ok(proj)
+    }
+
+    pub fn remove_project(&self, id_or_name: &str) -> Result<bool> {
+        let _guard = self
+            .commit_publish_lock
+            .lock()
+            .expect("commit_publish_lock poisoned");
+        let existing = self
+            .storage
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id.as_str() == id_or_name || p.name == id_or_name);
+        let removed = self.storage.remove_project(id_or_name)?;
+        if removed && let Some(proj) = existing {
+            self.event_hub.publish(StreamPayload::ProjectRemoved {
+                id: proj.id.to_string(),
+                repo_path: proj.repo_path,
+            });
+        }
+        Ok(removed)
+    }
+
+    pub fn set_project_run_command(
+        &self,
+        id_or_name: &str,
+        run_command: Option<&str>,
+    ) -> Result<ProjectRecord> {
+        let _guard = self
+            .commit_publish_lock
+            .lock()
+            .expect("commit_publish_lock poisoned");
+        let proj = self
+            .storage
+            .set_project_run_command(id_or_name, run_command)?;
+        self.event_hub
+            .publish(StreamPayload::ProjectUpdated(proj.clone()));
+        Ok(proj)
+    }
+
+    pub fn compute_task_conflicts(&self) -> Result<HashMap<String, TaskConflictInfo>> {
+        let tasks = self.storage.list_tasks(None)?;
+        let mut by_repo: HashMap<PathBuf, Vec<(String, Vec<String>)>> = HashMap::new();
+
+        for t in tasks {
+            if t.archived_at.is_some() || t.state.is_terminal() {
+                continue;
+            }
+            let Some(ref wt) = t.worktree_path else {
+                continue;
+            };
+            let Ok(snap) = self.worktrees.inspect_worktree(wt) else {
+                continue;
+            };
+            if snap.changed_files.is_empty() {
+                continue;
+            }
+            let norm_repo = std::fs::canonicalize(&t.repo_path).unwrap_or(t.repo_path);
+            let changed: Vec<String> = snap
+                .changed_files
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            by_repo
+                .entry(norm_repo)
+                .or_default()
+                .push((t.id.to_string(), changed));
+        }
+
+        let mut out: HashMap<String, TaskConflictInfo> = HashMap::new();
+        for entries in by_repo.values() {
+            for i in 0..entries.len() {
+                for j in (i + 1)..entries.len() {
+                    let (id_a, files_a) = &entries[i];
+                    let (id_b, files_b) = &entries[j];
+                    let overlap: Vec<String> = files_a
+                        .iter()
+                        .filter(|f| files_b.contains(f))
+                        .cloned()
+                        .collect();
+                    if overlap.is_empty() {
+                        continue;
+                    }
+                    for (self_id, other_id) in [(id_a, id_b), (id_b, id_a)] {
+                        let info = out.entry(self_id.clone()).or_insert_with(|| {
+                            TaskConflictInfo {
+                                conflicting_task_ids: Vec::new(),
+                                overlapping_files: Vec::new(),
+                            }
+                        });
+                        if !info.conflicting_task_ids.contains(other_id) {
+                            info.conflicting_task_ids.push(other_id.clone());
+                        }
+                        for f in &overlap {
+                            if !info.overlapping_files.contains(f) {
+                                info.overlapping_files.push(f.clone());
+                            }
+                        }
+                        info.overlapping_files.sort();
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub async fn sync_snapshot(&self) -> Result<SyncSnapshot> {
+        let epoch = self.event_hub.epoch().to_string();
+        let stream_seq = self.event_hub.current_seq();
+        let tasks = self.storage.list_tasks(None)?;
+        let projects = self.storage.list_projects()?;
+        let providers = self.storage.list_provider_health()?;
+        let active_sessions = self.list_active_sessions().await;
+        let conflicts = self.compute_task_conflicts()?;
+        Ok(SyncSnapshot {
+            epoch,
+            stream_seq,
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            tasks,
+            projects,
+            providers,
+            active_sessions,
+            conflicts,
+        })
     }
 
     pub fn task_log_path(&self, task_id: &TaskId) -> PathBuf {
@@ -307,7 +604,7 @@ impl RuntimeEngine {
                 };
                 self.storage.save_checkpoint(&cp)?;
                 if task.state == TaskState::Running {
-                    let _ = self.storage.transition_task(
+                    let _ = self.transition_and_publish(
                         &task.id,
                         TaskState::Checkpointing,
                         None,
@@ -317,7 +614,7 @@ impl RuntimeEngine {
                         false,
                     )?;
                 }
-                let updated = self.storage.transition_task(
+                let updated = self.transition_and_publish(
                     &task.id,
                     TaskState::Handoff,
                     None,
@@ -330,7 +627,7 @@ impl RuntimeEngine {
                 continue;
             }
 
-            let updated = self.storage.transition_task(
+            let updated = self.transition_and_publish(
                 &task.id,
                 TaskState::Blocked,
                 None,
@@ -440,7 +737,7 @@ impl RuntimeEngine {
             DependencyStatus::Ready => {}
             DependencyStatus::Waiting(_) => return Ok(pre_task),
             DependencyStatus::BlockedByFailed(dep_id) => {
-                return self.storage.transition_task(
+                return self.transition_and_publish(
                     task_id,
                     TaskState::Blocked,
                     None,
@@ -475,7 +772,7 @@ impl RuntimeEngine {
                 return Ok(task);
             }
             if task.handoff_count >= self.config.max_handoffs {
-                return self.storage.transition_task(
+                return self.transition_and_publish(
                     task_id,
                     TaskState::Blocked,
                     None,
@@ -509,7 +806,7 @@ impl RuntimeEngine {
             {
                 Ok(d) => d,
                 Err(e) => {
-                    return self.storage.transition_task(
+                    return self.transition_and_publish(
                         task_id,
                         TaskState::Blocked,
                         None,
@@ -526,7 +823,7 @@ impl RuntimeEngine {
                 continue;
             };
 
-            let _task = self.storage.transition_task(
+            let _task = self.transition_and_publish(
                 task_id,
                 TaskState::Assigned,
                 Some(&decision.provider),
@@ -536,7 +833,7 @@ impl RuntimeEngine {
                 false,
             )?;
 
-            let task = self.storage.transition_task(
+            let task = self.transition_and_publish(
                 task_id,
                 TaskState::Running,
                 Some(&decision.provider),
@@ -617,6 +914,7 @@ impl RuntimeEngine {
                     &self.storage,
                     &self.live_sessions,
                     &self.event_bus,
+                    &self.event_hub,
                     task_id,
                     &exec_id,
                     task.attempt_count,
@@ -633,6 +931,7 @@ impl RuntimeEngine {
                 self.storage.clone(),
                 self.live_sessions.clone(),
                 self.event_bus.clone(),
+                self.event_hub.clone(),
                 task.id.clone(),
                 exec_id.clone(),
                 task.attempt_count,
@@ -682,6 +981,7 @@ impl RuntimeEngine {
                 &self.storage,
                 &self.live_sessions,
                 &self.event_bus,
+                &self.event_hub,
                 task_id,
                 &exec_id,
                 task.attempt_count,
@@ -704,7 +1004,7 @@ impl RuntimeEngine {
                         result.model
                     ),
                 );
-                return self.storage.transition_task(
+                return self.transition_and_publish(
                     task_id,
                     TaskState::ReviewRequired,
                     Some(&decision.provider),
@@ -747,7 +1047,7 @@ impl RuntimeEngine {
                     created_at: Utc::now(),
                 };
                 self.storage.save_checkpoint(&cp)?;
-                self.storage.transition_task(
+                self.transition_and_publish(
                     task_id,
                     TaskState::Checkpointing,
                     None,
@@ -756,7 +1056,7 @@ impl RuntimeEngine {
                     false,
                     false,
                 )?;
-                self.storage.transition_task(
+                self.transition_and_publish(
                     task_id,
                     TaskState::Handoff,
                     None,
@@ -796,7 +1096,7 @@ impl RuntimeEngine {
             };
             self.storage.save_checkpoint(&cp)?;
 
-            self.storage.transition_task(
+            self.transition_and_publish(
                 task_id,
                 TaskState::Checkpointing,
                 None,
@@ -806,7 +1106,7 @@ impl RuntimeEngine {
                 false,
             )?;
 
-            self.storage.transition_task(
+            self.transition_and_publish(
                 task_id,
                 TaskState::Handoff,
                 None,
@@ -820,6 +1120,7 @@ impl RuntimeEngine {
                 &self.storage,
                 &self.live_sessions,
                 &self.event_bus,
+                &self.event_hub,
                 task_id,
                 &exec_id,
                 task.attempt_count,
@@ -872,7 +1173,11 @@ impl RuntimeEngine {
             | FailureKind::ToolOrTaskFailure => {}
         }
 
-        self.storage.upsert_provider_health(&h)
+        self.storage.upsert_provider_health(&h)?;
+        let all_health = self.storage.list_provider_health()?;
+        self.event_hub
+            .publish(StreamPayload::ProviderHealthUpdated(all_health));
+        Ok(())
     }
 }
 
@@ -1073,6 +1378,7 @@ async fn record_and_broadcast_event(
     storage: &Storage,
     live_sessions: &Arc<RwLock<HashMap<TaskId, LiveSessionSnapshot>>>,
     event_bus: &broadcast::Sender<AgentEvent>,
+    event_hub: &EventHub,
     task_id: &TaskId,
     execution_id: &ExecutionId,
     attempt_number: u32,
@@ -1091,6 +1397,7 @@ async fn record_and_broadcast_event(
         apply_event_to_snapshot(snap, &event);
     }
     let _ = event_bus.send(event.clone());
+    event_hub.publish(StreamPayload::AgentEvent(event.clone()));
     Ok(event)
 }
 
@@ -1099,6 +1406,7 @@ fn spawn_event_consumer(
     storage: Storage,
     live_sessions: Arc<RwLock<HashMap<TaskId, LiveSessionSnapshot>>>,
     event_bus: broadcast::Sender<AgentEvent>,
+    event_hub: EventHub,
     task_id: TaskId,
     execution_id: ExecutionId,
     attempt_number: u32,
@@ -1119,6 +1427,7 @@ fn spawn_event_consumer(
                                 &storage,
                                 &live_sessions,
                                 &event_bus,
+                                &event_hub,
                                 &task_id,
                                 &execution_id,
                                 attempt_number,
@@ -1140,6 +1449,7 @@ fn spawn_event_consumer(
                         &storage,
                         &live_sessions,
                         &event_bus,
+                        &event_hub,
                         &task_id,
                         &execution_id,
                         attempt_number,
@@ -1164,6 +1474,7 @@ fn spawn_event_consumer(
                             &storage,
                             &live_sessions,
                             &event_bus,
+                            &event_hub,
                             &task_id,
                             &execution_id,
                             attempt_number,
@@ -1184,6 +1495,7 @@ fn spawn_event_consumer(
                             &storage,
                             &live_sessions,
                             &event_bus,
+                            &event_hub,
                             &task_id,
                             &execution_id,
                             attempt_number,
@@ -1196,6 +1508,7 @@ fn spawn_event_consumer(
                         &storage,
                         &live_sessions,
                         &event_bus,
+                        &event_hub,
                         &task_id,
                         &execution_id,
                         attempt_number,
@@ -1257,6 +1570,13 @@ mod tests {
         let storage = Storage::open_in_memory().unwrap();
         let config = SteadloopConfig::for_home("/tmp/steadloop-test");
         RuntimeEngine::new(config, storage, Vec::new())
+    }
+
+    fn test_engine_with_mock_provider(provider_id: ProviderId) -> RuntimeEngine {
+        let storage = Storage::open_in_memory().unwrap();
+        let config = SteadloopConfig::for_home("/tmp/steadloop-test");
+        let mock = Arc::new(steadloop_providers::MockProvider::new(provider_id));
+        RuntimeEngine::new(config, storage, vec![mock])
     }
 
     fn create_review_task(engine: &RuntimeEngine) -> TaskRecord {
@@ -1440,5 +1760,136 @@ mod tests {
 
         let blocked = engine.run_task_to_settlement(&downstream.id).await.unwrap();
         assert_eq!(blocked.state, TaskState::Blocked);
+    }
+
+    #[tokio::test]
+    async fn refresh_provider_health_preserves_sticky_auth_and_billing_errors() {
+        let engine = test_engine_with_mock_provider(ProviderId::ClaudeCode);
+        engine
+            .update_health_on_failure(&ProviderId::ClaudeCode, FailureKind::AuthError, "token expired")
+            .unwrap();
+        let refreshed = engine.refresh_provider_health().await.unwrap();
+        let claude = refreshed
+            .iter()
+            .find(|p| p.provider == ProviderId::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.state, ProviderState::AuthRequired);
+        assert!(!claude.authenticated);
+        assert_eq!(claude.last_error.as_deref(), Some("token expired"));
+
+        let reset = engine
+            .reset_provider_health(&ProviderId::ClaudeCode)
+            .await
+            .unwrap();
+        assert_eq!(reset.state, ProviderState::Available);
+    }
+
+    #[tokio::test]
+    async fn refresh_provider_health_preserves_sticky_unavailable_billing_error() {
+        let engine = test_engine_with_mock_provider(ProviderId::ClaudeCode);
+        engine
+            .update_health_on_failure(
+                &ProviderId::ClaudeCode,
+                FailureKind::BillingError,
+                "quota exceeded",
+            )
+            .unwrap();
+        let refreshed = engine.refresh_provider_health().await.unwrap();
+        let claude = refreshed
+            .iter()
+            .find(|p| p.provider == ProviderId::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.state, ProviderState::Unavailable);
+        assert_eq!(claude.last_error.as_deref(), Some("quota exceeded"));
+
+        engine
+            .set_provider_disabled(&ProviderId::ClaudeCode, false)
+            .unwrap();
+        let after_enable = engine.refresh_provider_health().await.unwrap();
+        let claude_after = after_enable
+            .iter()
+            .find(|p| p.provider == ProviderId::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude_after.state, ProviderState::Available);
+        assert_eq!(claude_after.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn mutation_wrappers_publish_ordered_events_and_conflicts_on_lifecycle_transitions() {
+        let engine = test_engine();
+        let sub = engine.subscribe_stream_from(None);
+        assert_eq!(sub.hello.current_seq, 0);
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "Wrapped".into(),
+                prompt: "Do work".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+
+        let _ = engine.cancel_task(&task.id).unwrap();
+        let _ = engine.archive_task(&task.id).unwrap();
+        let _ = engine.unarchive_task(&task.id).unwrap();
+
+        let proj = engine
+            .add_project("demo", Path::new("/tmp/repo"), Some("main"))
+            .unwrap();
+        let _ = engine
+            .set_project_run_command(proj.id.as_str(), Some("cargo test"))
+            .unwrap();
+        assert!(engine.remove_project(proj.id.as_str()).unwrap());
+
+        // AssistantDelta must NOT emit conflicts_updated
+        let _ = record_and_broadcast_event(
+            &engine.storage,
+            &engine.live_sessions,
+            &engine.event_bus,
+            &engine.event_hub,
+            &task.id,
+            &ExecutionId::new(),
+            1,
+            &ProviderId::ClaudeCode,
+            AgentEventKind::AssistantDelta {
+                text: "hello".into(),
+                is_thinking: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let replay = engine
+            .subscribe_stream_from(Some(&format!("{}:0", sub.hello.epoch)))
+            .replay;
+        let names: Vec<&str> = replay.iter().map(|e| e.payload.event_name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "task_updated",      // submit
+                "task_updated",      // cancel
+                "conflicts_updated", // cancel
+                "task_updated",      // archive
+                "conflicts_updated", // archive
+                "task_updated",      // unarchive
+                "conflicts_updated", // unarchive
+                "project_updated",   // add_project
+                "project_updated",   // set_project_run_command
+                "project_removed",   // remove_project
+                "agent_event",       // AssistantDelta (no conflicts_updated!)
+            ]
+        );
+
+        let snap = engine.sync_snapshot().await.unwrap();
+        assert_eq!(snap.epoch, sub.hello.epoch);
+        assert_eq!(snap.stream_seq, 11);
+        assert_eq!(snap.tasks.len(), 1);
     }
 }

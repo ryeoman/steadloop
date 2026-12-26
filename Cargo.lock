@@ -3386,6 +3386,7 @@ dependencies = [
  "steadloop-worktree",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ steadloop-router = { path = "../steadloop-router" }
 steadloop-storage = { path = "../steadloop-storage" }
 steadloop-worktree = { path = "../steadloop-worktree" }
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
