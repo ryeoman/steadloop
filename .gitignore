@@ -5,6 +5,7 @@ target
 
 # Brainstorming mockups & GUI build artifacts
 .superpowers/
+.worktrees/
 .steadloop/
 crates/steadloop-gui/node_modules/
 crates/steadloop-gui/dist/
