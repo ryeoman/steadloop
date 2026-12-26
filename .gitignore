@@ -5,6 +5,7 @@ target
 
 # Brainstorming mockups & GUI build artifacts
 .superpowers/
+.steadloop/
 crates/steadloop-gui/node_modules/
 crates/steadloop-gui/dist/
 crates/steadloop-gui/src-tauri/binaries/
