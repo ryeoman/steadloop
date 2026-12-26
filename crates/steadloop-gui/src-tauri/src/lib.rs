@@ -1,6 +1,7 @@
 mod canvas;
 mod daemon;
 mod git;
+mod stream;
 
 use canvas::RepoSummary;
 use daemon::EnsureDaemonResult;
@@ -8,20 +9,29 @@ use git::GitDirInfo;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use steadloop_api::{
     AddProjectRequest, ApiClient, DaemonStatus, TaskDetailResponse, TaskEventsResponse,
     TaskLogsResponse,
 };
 use steadloop_core::{
     Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord,
-    SteadloopConfig, TaskRecord, TaskSpec, UpdateInfo,
+    SteadloopConfig, StreamStateSnapshot, TaskRecord, TaskSpec, UpdateInfo,
 };
 use steadloop_worktree::WorktreeDiff;
-use tauri::State;
+use stream::StreamSupervisorHandle;
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tokio::sync::RwLock;
 
 struct GuiState {
-    client: ApiClient,
+    client: Arc<RwLock<ApiClient>>,
+}
+
+impl GuiState {
+    async fn client(&self) -> ApiClient {
+        self.client.read().await.clone()
+    }
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -30,17 +40,18 @@ fn err_str(e: impl std::fmt::Display) -> String {
 
 #[tauri::command]
 async fn ensure_daemon_running(state: State<'_, GuiState>) -> Result<EnsureDaemonResult, String> {
-    Ok(daemon::ensure_daemon_running(&state.client).await)
+    let client = state.client().await;
+    Ok(daemon::ensure_daemon_running(&client).await)
 }
 
 #[tauri::command]
 async fn get_daemon_status(state: State<'_, GuiState>) -> Result<DaemonStatus, String> {
-    state.client.status().await.map_err(err_str)
+    state.client().await.status().await.map_err(err_str)
 }
 
 #[tauri::command]
 async fn list_projects(state: State<'_, GuiState>) -> Result<Vec<ProjectRecord>, String> {
-    state.client.list_projects().await.map_err(err_str)
+    state.client().await.list_projects().await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -51,7 +62,8 @@ async fn add_project(
     default_branch: Option<String>,
 ) -> Result<ProjectRecord, String> {
     state
-        .client
+        .client()
+        .await
         .add_project(&AddProjectRequest {
             name,
             repo_path: PathBuf::from(repo_path),
@@ -63,7 +75,7 @@ async fn add_project(
 
 #[tauri::command]
 async fn remove_project(state: State<'_, GuiState>, id: String) -> Result<bool, String> {
-    let val = state.client.remove_project(&id).await.map_err(err_str)?;
+    let val = state.client().await.remove_project(&id).await.map_err(err_str)?;
     Ok(val.get("removed").and_then(|v| v.as_bool()).unwrap_or(true))
 }
 
@@ -83,7 +95,7 @@ fn inspect_git_dir(path: String) -> GitDirInfo {
 
 #[tauri::command]
 async fn list_tasks(state: State<'_, GuiState>) -> Result<Vec<TaskRecord>, String> {
-    state.client.list_tasks().await.map_err(err_str)
+    state.client().await.list_tasks().await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -91,7 +103,7 @@ async fn get_task_detail(
     state: State<'_, GuiState>,
     id: String,
 ) -> Result<TaskDetailResponse, String> {
-    state.client.get_task(&id).await.map_err(err_str)
+    state.client().await.get_task(&id).await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -99,12 +111,17 @@ async fn get_task_checkpoints(
     state: State<'_, GuiState>,
     id: String,
 ) -> Result<Vec<Checkpoint>, String> {
-    state.client.task_checkpoints(&id).await.map_err(err_str)
+    state
+        .client()
+        .await
+        .task_checkpoints(&id)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
 async fn get_task_diff(state: State<'_, GuiState>, id: String) -> Result<WorktreeDiff, String> {
-    state.client.task_diff(&id).await.map_err(err_str)
+    state.client().await.task_diff(&id).await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -113,7 +130,12 @@ async fn get_task_logs(
     id: String,
     offset: usize,
 ) -> Result<TaskLogsResponse, String> {
-    state.client.task_logs(&id, offset).await.map_err(err_str)
+    state
+        .client()
+        .await
+        .task_logs(&id, offset)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -125,7 +147,8 @@ async fn get_task_events(
     wait_ms: u64,
 ) -> Result<TaskEventsResponse, String> {
     state
-        .client
+        .client()
+        .await
         .task_events(&id, after_seq, limit, wait_ms)
         .await
         .map_err(err_str)
@@ -135,37 +158,57 @@ async fn get_task_events(
 async fn list_active_sessions(
     state: State<'_, GuiState>,
 ) -> Result<HashMap<String, LiveSessionSnapshot>, String> {
-    state.client.active_sessions().await.map_err(err_str)
+    state.client().await.active_sessions().await.map_err(err_str)
 }
 
 #[tauri::command]
 async fn submit_task(state: State<'_, GuiState>, spec: TaskSpec) -> Result<TaskRecord, String> {
-    state.client.submit_task(&spec).await.map_err(err_str)
+    state.client().await.submit_task(&spec).await.map_err(err_str)
 }
 
 #[tauri::command]
 async fn resume_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client.resume_task(&id).await.map_err(err_str)
+    state.client().await.resume_task(&id).await.map_err(err_str)
 }
 
 #[tauri::command]
 async fn cancel_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client.cancel_task(&id).await.map_err(err_str)
+    state.client().await.cancel_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pause_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
+    state.client().await.pause_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn handoff_task(
+    state: State<'_, GuiState>,
+    id: String,
+    target: Option<String>,
+    reason: Option<String>,
+) -> Result<TaskRecord, String> {
+    state
+        .client()
+        .await
+        .handoff_task(&id, target.as_deref(), reason.as_deref())
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
 async fn approve_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client.approve_task(&id).await.map_err(err_str)
+    state.client().await.approve_task(&id).await.map_err(err_str)
 }
 
 #[tauri::command]
 async fn archive_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client.archive_task(&id).await.map_err(err_str)
+    state.client().await.archive_task(&id).await.map_err(err_str)
 }
 
 #[tauri::command]
 async fn unarchive_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client.unarchive_task(&id).await.map_err(err_str)
+    state.client().await.unarchive_task(&id).await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -190,7 +233,7 @@ async fn collect_allowed_paths(client: &ApiClient) -> Result<Vec<PathBuf>, Strin
 async fn get_task_conflicts(
     state: State<'_, GuiState>,
 ) -> Result<HashMap<String, steadloop_api::TaskConflictInfo>, String> {
-    state.client.task_conflicts().await.map_err(err_str)
+    state.client().await.task_conflicts().await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -200,7 +243,8 @@ async fn set_project_run_command(
     run_command: Option<String>,
 ) -> Result<ProjectRecord, String> {
     state
-        .client
+        .client()
+        .await
         .set_project_run_command(&id, run_command.as_deref())
         .await
         .map_err(err_str)
@@ -211,7 +255,8 @@ async fn run_project_command(
     state: State<'_, GuiState>,
     project_id: String,
 ) -> Result<(), String> {
-    let projects = state.client.list_projects().await.map_err(err_str)?;
+    let client = state.client().await;
+    let projects = client.list_projects().await.map_err(err_str)?;
     let proj = projects
         .into_iter()
         .find(|p| p.id.as_str() == project_id)
@@ -222,28 +267,31 @@ async fn run_project_command(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "No local run command configured for this project".to_string())?;
-    let allowed = collect_allowed_paths(&state.client).await?;
+    let allowed = collect_allowed_paths(&client).await?;
     let safe = canvas::validate_allowlisted_path(&proj.repo_path.to_string_lossy(), &allowed)?;
     canvas::run_command_in_terminal(&safe, cmd)
 }
 
 #[tauri::command]
 async fn open_in_terminal(state: State<'_, GuiState>, path: String) -> Result<(), String> {
-    let allowed = collect_allowed_paths(&state.client).await?;
+    let client = state.client().await;
+    let allowed = collect_allowed_paths(&client).await?;
     let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
     canvas::open_in_terminal(&safe)
 }
 
 #[tauri::command]
 async fn open_in_finder(state: State<'_, GuiState>, path: String) -> Result<(), String> {
-    let allowed = collect_allowed_paths(&state.client).await?;
+    let client = state.client().await;
+    let allowed = collect_allowed_paths(&client).await?;
     let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
     canvas::open_in_finder(&safe)
 }
 
 #[tauri::command]
 async fn open_in_editor(state: State<'_, GuiState>, path: String) -> Result<(), String> {
-    let allowed = collect_allowed_paths(&state.client).await?;
+    let client = state.client().await;
+    let allowed = collect_allowed_paths(&client).await?;
     let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
     canvas::open_in_editor(&safe)
 }
@@ -255,7 +303,8 @@ async fn request_changes(
     feedback: String,
 ) -> Result<TaskRecord, String> {
     state
-        .client
+        .client()
+        .await
         .request_changes(&id, &feedback)
         .await
         .map_err(err_str)
@@ -268,7 +317,8 @@ async fn follow_up_task(
     message: String,
 ) -> Result<TaskRecord, String> {
     state
-        .client
+        .client()
+        .await
         .follow_up_task(&id, &message)
         .await
         .map_err(err_str)
@@ -276,18 +326,41 @@ async fn follow_up_task(
 
 #[tauri::command]
 async fn list_providers(state: State<'_, GuiState>) -> Result<Vec<ProviderHealthRecord>, String> {
-    state.client.providers().await.map_err(err_str)
+    state.client().await.providers().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn reset_provider_health(
+    state: State<'_, GuiState>,
+    id: String,
+) -> Result<ProviderHealthRecord, String> {
+    state
+        .client()
+        .await
+        .reset_provider_health(&id)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
 async fn enable_provider(state: State<'_, GuiState>, id: String) -> Result<(), String> {
-    state.client.enable_provider(&id).await.map_err(err_str)?;
+    state
+        .client()
+        .await
+        .enable_provider(&id)
+        .await
+        .map_err(err_str)?;
     Ok(())
 }
 
 #[tauri::command]
 async fn disable_provider(state: State<'_, GuiState>, id: String) -> Result<(), String> {
-    state.client.disable_provider(&id).await.map_err(err_str)?;
+    state
+        .client()
+        .await
+        .disable_provider(&id)
+        .await
+        .map_err(err_str)?;
     Ok(())
 }
 
@@ -297,7 +370,8 @@ async fn list_executions(
     task_id: Option<String>,
 ) -> Result<Vec<ExecutionRecord>, String> {
     state
-        .client
+        .client()
+        .await
         .list_executions(task_id.as_deref())
         .await
         .map_err(err_str)
@@ -305,11 +379,24 @@ async fn list_executions(
 
 #[tauri::command]
 async fn check_for_updates(state: State<'_, GuiState>, force: bool) -> Result<UpdateInfo, String> {
-    if let Ok(info) = state.client.check_update(force).await {
+    if let Ok(info) = state.client().await.check_update(force).await {
         return Ok(info);
     }
     let cfg = SteadloopConfig::load_or_default().map_err(err_str)?;
     Ok(steadloop_api::updates::check_for_updates(&cfg, force).await)
+}
+
+#[tauri::command]
+async fn get_stream_status(
+    supervisor: State<'_, StreamSupervisorHandle>,
+) -> Result<StreamStateSnapshot, String> {
+    Ok(supervisor.status().await)
+}
+
+#[tauri::command]
+fn trigger_stream_resync(supervisor: State<'_, StreamSupervisorHandle>) -> Result<(), String> {
+    supervisor.trigger_resync();
+    Ok(())
 }
 
 #[tauri::command]
@@ -341,10 +428,22 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 pub fn run() {
-    let client = daemon::make_api_client().expect("failed to load Steadloop configuration");
+    let raw_client = daemon::make_api_client().expect("failed to load Steadloop configuration");
+    let client = Arc::new(RwLock::new(raw_client));
+    let client_for_setup = client.clone();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(GuiState { client })
+        .setup(move |app| {
+            let handle = StreamSupervisorHandle::spawn_singleton(
+                app.handle().clone(),
+                client_for_setup,
+            );
+            app.manage(handle);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             ensure_daemon_running,
             get_daemon_status,
@@ -363,6 +462,8 @@ pub fn run() {
             submit_task,
             resume_task,
             cancel_task,
+            pause_task,
+            handoff_task,
             approve_task,
             archive_task,
             unarchive_task,
@@ -376,12 +477,22 @@ pub fn run() {
             request_changes,
             follow_up_task,
             list_providers,
+            reset_provider_health,
             enable_provider,
             disable_provider,
             list_executions,
             check_for_updates,
             open_external_url,
+            get_stream_status,
+            trigger_stream_resync,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Steadloop desktop app");
+        .build(tauri::generate_context!())
+        .expect("error while building Steadloop desktop app")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(handle) = app_handle.try_state::<StreamSupervisorHandle>()
+            {
+                handle.shutdown();
+            }
+        });
 }
