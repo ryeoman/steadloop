@@ -117,6 +117,7 @@ enum ProviderAction {
     Health,
     Enable { id: String },
     Disable { id: String },
+    ResetHealth { id: String },
 }
 
 #[derive(Subcommand)]
@@ -146,6 +147,16 @@ enum TaskAction {
     },
     Resume {
         id: String,
+    },
+    Pause {
+        id: String,
+    },
+    Handoff {
+        id: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
     },
     Cancel {
         id: String,
@@ -621,6 +632,12 @@ async fn handle_providers(
             let res = client.disable_provider(&id).await?;
             print_out(&res, json_out, || println!("Disabled {id}"));
         }
+        ProviderAction::ResetHealth { id } => {
+            let res = client.reset_provider_health(&id).await?;
+            print_out(&res, json_out, || {
+                println!("Reset health for {} ({:?})", res.provider, res.state)
+            });
+        }
     }
     Ok(())
 }
@@ -748,6 +765,16 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
         TaskAction::Resume { id } => {
             let task = client.resume_task(&id).await?;
             print_out(&task, json_out, || println!("Resumed {}", task.id));
+        }
+        TaskAction::Pause { id } => {
+            let task = client.pause_task(&id).await?;
+            print_out(&task, json_out, || println!("Paused {}", task.id));
+        }
+        TaskAction::Handoff { id, to, reason } => {
+            let task = client
+                .handoff_task(&id, to.as_deref(), reason.as_deref())
+                .await?;
+            print_out(&task, json_out, || println!("Handed off {}", task.id));
         }
         TaskAction::Cancel { id } => {
             let task = client.cancel_task(&id).await?;

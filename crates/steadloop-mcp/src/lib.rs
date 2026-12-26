@@ -89,6 +89,28 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "steadloop_pause_task",
+            "description": "Pause a running or queued task and checkpoint its worktree state",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": { "task_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "steadloop_handoff_task",
+            "description": "Manually hand off a task to another provider",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "target_provider": { "type": "string" },
+                    "reason": { "type": "string" }
+                }
+            }
+        },
+        {
             "name": "steadloop_cancel_task",
             "description": "Cancel a queued or running task",
             "inputSchema": {
@@ -220,6 +242,16 @@ async fn call_tool(client: &ApiClient, name: &str, args: Value) -> Result<Value>
             let tid = args["task_id"].as_str().unwrap_or("");
             Ok(serde_json::to_value(client.resume_task(tid).await?).unwrap())
         }
+        "steadloop_pause_task" => {
+            let tid = args["task_id"].as_str().unwrap_or("");
+            Ok(serde_json::to_value(client.pause_task(tid).await?).unwrap())
+        }
+        "steadloop_handoff_task" => {
+            let tid = args["task_id"].as_str().unwrap_or("");
+            let target = args["target_provider"].as_str();
+            let reason = args["reason"].as_str();
+            Ok(serde_json::to_value(client.handoff_task(tid, target, reason).await?).unwrap())
+        }
         "steadloop_cancel_task" => {
             let tid = args["task_id"].as_str().unwrap_or("");
             Ok(serde_json::to_value(client.cancel_task(tid).await?).unwrap())
@@ -303,6 +335,6 @@ mod tests {
         .await
         .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 11);
+        assert_eq!(tools, 13);
     }
 }

@@ -396,6 +396,15 @@ async fn handle_handoff_task(
         .engine
         .handoff_task(&tid, req.target.as_deref(), req.reason.as_deref())
         .map_err(map_err)?;
+    if matches!(task.state, TaskState::Pending | TaskState::Handoff)
+        && !state.engine.is_task_active(&tid)
+    {
+        let engine = state.engine.clone();
+        let tid_clone = tid.clone();
+        tokio::spawn(async move {
+            let _ = engine.run_task_to_settlement(&tid_clone).await;
+        });
+    }
     Ok(Json(task))
 }
 
@@ -1423,13 +1432,13 @@ mod tests {
         assert!(!health.manually_disabled);
 
         let pause_err = client.pause_task("missing").await.unwrap_err();
-        assert!(pause_err.to_string().contains("409"));
+        assert!(pause_err.to_string().contains("404"));
 
         let handoff_err = client
             .handoff_task("missing", Some("codex"), Some("manual"))
             .await
             .unwrap_err();
-        assert!(handoff_err.to_string().contains("409"));
+        assert!(handoff_err.to_string().contains("404"));
 
         client.reload_token("wrong-token".into());
         let unauth = client.sync_snapshot().await.unwrap_err();

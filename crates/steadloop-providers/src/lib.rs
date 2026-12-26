@@ -42,6 +42,7 @@ pub struct ExecutionRequest {
     pub billing_policy: BillingPolicy,
     pub delegation_depth: u32,
     pub max_delegation_depth: u32,
+    pub cancel_grace_secs: u64,
     pub log_path: Option<PathBuf>,
     pub event_tx: Option<mpsc::UnboundedSender<ProviderStreamEvent>>,
 }
@@ -125,10 +126,68 @@ pub fn classify_cli_failure(exit_code: Option<i32>, combined_output: &str) -> Fa
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn run_command_with_cancel<FOut, FErr>(
+    cmd: Command,
+    timeout: Duration,
+    cancel_rx: watch::Receiver<bool>,
+    log_path: Option<&Path>,
+    on_stdout_line: FOut,
+    on_stderr_line: FErr,
+    event_tx: Option<&mpsc::UnboundedSender<ProviderStreamEvent>>,
+    model_name: &str,
+) -> Result<(Option<i32>, String, String, bool)>
+where
+    FOut: FnMut(&str) + Send + 'static,
+    FErr: FnMut(&str) + Send + 'static,
+{
+    run_command_with_cancel_grace(
+        cmd,
+        timeout,
+        Duration::from_secs(3),
+        cancel_rx,
+        log_path,
+        on_stdout_line,
+        on_stderr_line,
+        event_tx,
+        model_name,
+    )
+    .await
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    cancel_rx.wait_for(|v| *v).await.is_ok()
+}
+
+async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            let pgid = -(pid as libc::pid_t);
+            // SAFETY: pgid is negative of the spawned child's PID (its own process group).
+            unsafe {
+                libc::kill(pgid, libc::SIGTERM);
+            }
+            if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+                return;
+            }
+            // SAFETY: escalate to SIGKILL on the process group after grace timeout.
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
+            let _ = child.wait().await;
+            return;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_command_with_cancel_grace<FOut, FErr>(
     mut cmd: Command,
     timeout: Duration,
+    cancel_grace: Duration,
     mut cancel_rx: watch::Receiver<bool>,
     log_path: Option<&Path>,
     mut on_stdout_line: FOut,
@@ -146,6 +205,9 @@ where
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     let mut child = cmd
         .spawn()
         .map_err(|e| SteadloopError::Provider(e.to_string()))?;
@@ -225,15 +287,15 @@ where
                 }
                 Ok(Err(e)) => Err(SteadloopError::Provider(e.to_string())),
                 Err(_) => {
-                    let _ = child.kill().await;
+                    terminate_child(&mut child, cancel_grace).await;
                     let stdout = out_task.await.unwrap_or_default();
                     let _ = err_task.await;
                     Ok((None, stdout, "execution timed out".to_string(), true))
                 }
             }
         }
-        _ = cancel_rx.changed() => {
-            let _ = child.kill().await;
+        true = wait_for_cancel(&mut cancel_rx) => {
+            terminate_child(&mut child, cancel_grace).await;
             let stdout = out_task.await.unwrap_or_default();
             let _ = err_task.await;
             Ok((None, stdout, "execution cancelled".to_string(), false))
@@ -364,9 +426,10 @@ impl AgentProvider for ClaudeCodeAdapter {
         let tx_err = req.event_tx.clone();
         let model_name = req.model.clone().unwrap_or_else(|| "default".to_string());
 
-        let (code, stdout, stderr, timed_out) = run_command_with_cancel(
+        let (code, stdout, stderr, timed_out) = run_command_with_cancel_grace(
             cmd,
             req.timeout,
+            Duration::from_secs(req.cancel_grace_secs),
             cancel_rx,
             req.log_path.as_deref(),
             move |line| {
@@ -537,9 +600,10 @@ impl AgentProvider for AntigravityAdapter {
         let tx_err = req.event_tx.clone();
         let model_name = req.model.clone().unwrap_or_else(|| "default".to_string());
 
-        let (code, stdout, stderr, timed_out) = run_command_with_cancel(
+        let (code, stdout, stderr, timed_out) = run_command_with_cancel_grace(
             cmd,
             req.timeout,
+            Duration::from_secs(req.cancel_grace_secs),
             cancel_rx,
             req.log_path.as_deref(),
             move |line| {
@@ -699,9 +763,10 @@ impl AgentProvider for CodexAdapter {
         let tx_err = req.event_tx.clone();
         let model_name = req.model.clone().unwrap_or_else(|| "default".to_string());
 
-        let (code, stdout, stderr, timed_out) = run_command_with_cancel(
+        let (code, stdout, stderr, timed_out) = run_command_with_cancel_grace(
             cmd,
             req.timeout,
+            Duration::from_secs(req.cancel_grace_secs),
             cancel_rx,
             req.log_path.as_deref(),
             move |line| {
@@ -805,6 +870,12 @@ pub enum MockBehavior {
         error_message: Option<String>,
         files_to_write: Vec<(String, String)>,
     },
+    DelaySucceed {
+        delay_ms: u64,
+        ignore_cancel: bool,
+        output: String,
+        files_to_write: Vec<(String, String)>,
+    },
 }
 
 /// Deterministic mock provider for testing failover and recovery without consuming real quota.
@@ -877,7 +948,7 @@ impl AgentProvider for MockProvider {
     async fn execute(
         &self,
         req: ExecutionRequest,
-        _cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<AgentResult> {
         check_recursion_guard(&req)?;
         self.seen_prompts.lock().unwrap().push(req.prompt.clone());
@@ -1010,6 +1081,51 @@ impl AgentProvider for MockProvider {
                     duration_ms: 10,
                 })
             }
+            MockBehavior::DelaySucceed {
+                delay_ms,
+                ignore_cancel,
+                output,
+                files_to_write,
+            } => {
+                if ignore_cancel {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        true = wait_for_cancel(&mut cancel_rx) => {
+                            return Ok(AgentResult {
+                                execution_id: req.execution_id,
+                                provider: self.id.clone(),
+                                model: model_name,
+                                status: ExecutionStatus::Cancelled,
+                                output: "cancelled".to_string(),
+                                changed_files: vec![],
+                                test_results: None,
+                                error_kind: None,
+                                error_message: Some("execution cancelled".to_string()),
+                                usage_metadata: None,
+                                provider_session_id: Some(mock_session_id),
+                                duration_ms: 10,
+                            });
+                        }
+                    }
+                }
+                let changed = write_files(&files_to_write, &req.worktree_path);
+                Ok(AgentResult {
+                    execution_id: req.execution_id,
+                    provider: self.id.clone(),
+                    model: model_name,
+                    status: ExecutionStatus::Succeeded,
+                    output,
+                    changed_files: changed,
+                    test_results: None,
+                    error_kind: None,
+                    error_message: None,
+                    usage_metadata: None,
+                    provider_session_id: Some(mock_session_id),
+                    duration_ms: delay_ms,
+                })
+            }
         }
     }
 }
@@ -1087,5 +1203,34 @@ mod tests {
         assert_eq!(code, Some(0));
         assert_eq!(stdout.trim(), "eof-ok");
         assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_with_cancel_terminates_process_group_on_signal() {
+        let (tx, rx) = watch::channel(false);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let handle = tokio::spawn(async move {
+            run_command_with_cancel(
+                cmd,
+                Duration::from_secs(10),
+                rx,
+                None,
+                |_| {},
+                |_| {},
+                None,
+                "m",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send(true).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!res.3); // not timeout
     }
 }
