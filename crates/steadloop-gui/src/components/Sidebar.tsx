@@ -24,6 +24,7 @@ import type {
   UpdateInfo,
 } from "../types/steadloop";
 import { isTaskActive } from "./TaskList";
+import { SteadloopMark } from "./SteadloopMark";
 
 interface SidebarProps {
   daemonOnline: boolean;
@@ -124,18 +125,17 @@ export function Sidebar({
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <div
               style={{
-                width: 24,
-                height: 24,
-                borderRadius: 6,
-                background: "var(--accent-soft)",
-                border: "1px solid rgba(56,189,248,0.3)",
+                width: 26,
+                height: 26,
+                borderRadius: 7,
+                background: "var(--brand-iris-soft)",
+                border: "1px solid rgba(129, 140, 248, 0.28)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                color: "var(--accent-text)",
               }}
             >
-              <Layers size={14} />
+              <SteadloopMark size={18} />
             </div>
             <span style={{ fontWeight: 700, fontSize: 14, letterSpacing: "-0.01em" }}>
               Steadloop

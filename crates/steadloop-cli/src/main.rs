@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use steadloop_api::{AddProjectRequest, ApiClient, ApiState, build_router};
@@ -235,10 +236,17 @@ async fn main() -> Result<()> {
         Commands::Status => {
             let client = make_client(&cfg)?;
             let status = client.status().await?;
+            let style = CliStyle::detect();
             print_out(&status, cli.json, || {
                 println!(
-                    "Daemon ONLINE (pid {}) | tasks: {} total, {} active, {} blocked",
-                    status.pid, status.total_tasks, status.active_tasks, status.blocked_tasks
+                    "{} {} {} {}",
+                    style.iris("Daemon"),
+                    style.teal("ONLINE"),
+                    style.muted(&format!("(pid {})", status.pid)),
+                    style.muted(&format!(
+                        "| tasks: {} total, {} active, {} blocked",
+                        status.total_tasks, status.active_tasks, status.blocked_tasks
+                    ))
                 );
             });
         }
@@ -376,8 +384,14 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
         DaemonAction::Status => {
             let client = make_client(cfg)?;
             let healthy = client.health().await;
+            let style = CliStyle::detect();
             print_out(&serde_json::json!({"healthy": healthy}), json_out, || {
-                println!("steadloopd: {}", if healthy { "ONLINE" } else { "OFFLINE" });
+                let state = if healthy {
+                    style.teal("ONLINE")
+                } else {
+                    style.amber("OFFLINE")
+                };
+                println!("{} {}", style.muted("steadloopd:"), state);
             });
         }
         DaemonAction::Install { dry_run } => {
@@ -482,11 +496,17 @@ async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
         "hosts": host_reports,
         "update": update_info,
     });
+    let style = CliStyle::detect();
     print_out(&report, json_out, || {
-        println!("Steadloop Doctor");
+        println!("{}", style.iris("Steadloop Doctor"));
         println!(
-            "  Daemon: {}",
-            if daemon_online { "ONLINE" } else { "OFFLINE" }
+            "  {} {}",
+            style.muted("Daemon:"),
+            if daemon_online {
+                style.teal("ONLINE")
+            } else {
+                style.amber("OFFLINE")
+            }
         );
         match update_info.state {
             UpdateCheckState::UpdateAvailable => println!(
@@ -981,9 +1001,65 @@ fn format_event_human(kind: &AgentEventKind) -> String {
     }
 }
 
+/// Luminous Continuity ANSI styling helper for human-readable CLI output.
+#[derive(Clone, Copy)]
+struct CliStyle {
+    enabled: bool,
+}
+
+impl CliStyle {
+    fn detect() -> Self {
+        Self {
+            enabled: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+
+    fn paint(self, code: &str, text: &str) -> String {
+        if self.enabled {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn iris(self, text: &str) -> String {
+        self.paint("1;38;2;129;140;248", text)
+    }
+
+    fn teal(self, text: &str) -> String {
+        self.paint("1;38;2;45;212;191", text)
+    }
+
+    fn amber(self, text: &str) -> String {
+        self.paint("38;2;245;158;11", text)
+    }
+
+    fn muted(self, text: &str) -> String {
+        self.paint("38;2;148;163;184", text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_style_respects_enabled_flag() {
+        let plain = CliStyle { enabled: false };
+        assert_eq!(plain.iris("Steadloop"), "Steadloop");
+        assert_eq!(plain.teal("ONLINE"), "ONLINE");
+        assert_eq!(plain.amber("OFFLINE"), "OFFLINE");
+        assert_eq!(plain.muted("meta"), "meta");
+
+        let colored = CliStyle { enabled: true };
+        assert_eq!(
+            colored.iris("Steadloop"),
+            "\x1b[1;38;2;129;140;248mSteadloop\x1b[0m"
+        );
+        assert_eq!(colored.teal("ONLINE"), "\x1b[1;38;2;45;212;191mONLINE\x1b[0m");
+        assert_eq!(colored.amber("OFFLINE"), "\x1b[38;2;245;158;11mOFFLINE\x1b[0m");
+        assert_eq!(colored.muted("meta"), "\x1b[38;2;148;163;184mmeta\x1b[0m");
+    }
 
     #[test]
     fn renders_valid_service_definitions() {

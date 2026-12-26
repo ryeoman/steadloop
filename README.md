@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/media/steadloop-mark.svg" alt="Steadloop" width="44" height="44" align="absmiddle" />
+</p>
+
 # Steadloop
 
 > **Agents change. Work continues.**
@@ -70,6 +74,7 @@ cargo build --release --bin steadloop
 
 - **[How to Use Steadloop](docs/USAGE.md)** — Quickstart, failover walkthrough, MCP tools, CLI cheat sheet, and Desktop GUI guide
 - [Product Definition & Requirements](docs/PRODUCT.md)
+- [Brand & Design Guidelines](docs/DESIGN-GUIDELINES.md)
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Execution Lifecycle, Failover & Recovery](docs/EXECUTION-LIFECYCLE.md)
 

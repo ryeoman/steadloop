@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Cosmic Indigo Base + Subtle Top-Left Ambient Vignette -->
+    <radialGradient id="bg-glow" cx="32%" cy="28%" r="75%">
+      <stop offset="0%" stop-color="#1B213A"/>
+      <stop offset="55%" stop-color="#0F1324"/>
+      <stop offset="100%" stop-color="#0B0D17"/>
+    </radialGradient>
+
+    <!-- Violet Iris Orbital Gradient -->
+    <linearGradient id="iris-grad" x1="180" y1="260" x2="844" y2="764" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+
+    <!-- Aurora Teal Orbital Gradient -->
+    <linearGradient id="teal-grad" x1="844" y1="260" x2="180" y2="764" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="50%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+
+    <!-- Central Starlight Core Gradient -->
+    <radialGradient id="core-grad" cx="42%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </radialGradient>
+
+    <!-- Ambient Core Halo -->
+    <radialGradient id="core-halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.35"/>
+      <stop offset="45%" stop-color="#2DD4BF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0B0D17" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft Optical Glow Filters -->
+    <filter id="iris-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="22" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="teal-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="22" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="core-shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="16" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed square canvas -->
+  <rect width="1024" height="1024" fill="url(#bg-glow)"/>
+
+  <!-- Soft central ambient halo -->
+  <circle cx="512" cy="512" r="340" fill="url(#core-halo)"/>
+
+  <!-- Subtle outer halo rings for depth -->
+  <ellipse cx="512" cy="512" rx="310" ry="152" transform="rotate(-32 512 512)" stroke="#818CF8" stroke-width="64" stroke-opacity="0.16" filter="url(#iris-glow)"/>
+  <ellipse cx="512" cy="512" rx="310" ry="152" transform="rotate(32 512 512)" stroke="#2DD4BF" stroke-width="64" stroke-opacity="0.16" filter="url(#teal-glow)"/>
+
+  <!-- Primary luminous orbital rings (~15% safe padding) -->
+  <ellipse cx="512" cy="512" rx="310" ry="152" transform="rotate(-32 512 512)" stroke="url(#iris-grad)" stroke-width="62" stroke-opacity="0.92"/>
+  <ellipse cx="512" cy="512" rx="310" ry="152" transform="rotate(32 512 512)" stroke="url(#teal-grad)" stroke-width="62" stroke-opacity="0.92"/>
+
+  <!-- Specular inner rim highlights -->
+  <ellipse cx="512" cy="512" rx="310" ry="152" transform="rotate(-32 512 512)" stroke="#E0E7FF" stroke-width="6" stroke-opacity="0.32"/>
+  <ellipse cx="512" cy="512" rx="310" ry="152" transform="rotate(32 512 512)" stroke="#CCFBF1" stroke-width="6" stroke-opacity="0.32"/>
+
+  <!-- Steady Starlight Checkpoint Core -->
+  <circle cx="512" cy="512" r="76" fill="url(#core-grad)" filter="url(#core-shadow)"/>
+</svg>
