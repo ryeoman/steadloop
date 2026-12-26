@@ -1,8 +1,8 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use steadloop_core::{
-    AgentRole, ModelProfileConfig, ProviderHealthRecord, ProviderId, Result, RoutingPolicy,
-    SteadloopError, TaskComplexity, TaskRecord,
+    AgentRole, BlockedReason, ModelProfileConfig, ProviderHealthRecord, ProviderId, ProviderState,
+    Result, RoutingPolicy, SteadloopError, TaskComplexity, TaskRecord,
 };
 
 #[derive(Debug, Clone)]
@@ -31,17 +31,58 @@ impl TaskRouter {
         health_records: &[ProviderHealthRecord],
         exclude_providers: &[ProviderId],
     ) -> Result<RouteDecision> {
+        self.select_provider_with_override(task, health_records, exclude_providers, None)
+    }
+
+    pub fn select_provider_with_override(
+        &self,
+        task: &TaskRecord,
+        health_records: &[ProviderHealthRecord],
+        exclude_providers: &[ProviderId],
+        preferred_override: Option<&ProviderId>,
+    ) -> Result<RouteDecision> {
         let now = Utc::now();
+
+        if let Some(override_pid) = preferred_override {
+            let Some(record) = health_records.iter().find(|h| &h.provider == override_pid) else {
+                return Err(SteadloopError::Conflict(format!(
+                    "preferred provider '{override_pid}' is unknown or unconfigured"
+                )));
+            };
+            if record.manually_disabled {
+                return Err(SteadloopError::Conflict(format!(
+                    "preferred provider '{override_pid}' is manually disabled"
+                )));
+            }
+            if !record.is_routable_at(now) {
+                return Err(SteadloopError::Conflict(format!(
+                    "preferred provider '{override_pid}' is not currently routable (state: {})",
+                    record.state
+                )));
+            }
+            if exclude_providers.contains(override_pid) {
+                return Err(SteadloopError::Conflict(format!(
+                    "preferred provider '{override_pid}' is excluded for this attempt"
+                )));
+            }
+            let model = self.select_model(&record.provider, task.role, task.complexity);
+            return Ok(RouteDecision {
+                provider: record.provider.clone(),
+                model,
+            });
+        }
+
         let available: Vec<&ProviderHealthRecord> = health_records
             .iter()
             .filter(|h| h.is_routable_at(now) && !exclude_providers.contains(&h.provider))
             .collect();
 
         if available.is_empty() {
-            return Err(SteadloopError::NoAvailableProvider(
-                "all configured providers are unavailable, unauthenticated, or in cooldown"
-                    .to_string(),
-            ));
+            let (reason, message) = classify_unavailability(health_records, now);
+            return Err(SteadloopError::NoRoutableProvider {
+                reason,
+                message: message.to_string(),
+            });
         }
 
         let preferred_order = match task.routing_policy {
@@ -119,11 +160,54 @@ impl TaskRouter {
     }
 }
 
+fn classify_unavailability(
+    health_records: &[ProviderHealthRecord],
+    now: DateTime<Utc>,
+) -> (BlockedReason, &'static str) {
+    let has_cooldown_waiting = health_records.iter().any(|h| {
+        !h.manually_disabled
+            && h.installed
+            && h.state == ProviderState::RateLimited
+            && h.cooldown_until.is_some_and(|until| until > now)
+    });
+    if has_cooldown_waiting {
+        return (
+            BlockedReason::CooldownWaiting,
+            "all installed providers are unavailable or waiting on rate-limit cooldown",
+        );
+    }
+
+    let has_auth_required = health_records
+        .iter()
+        .any(|h| !h.manually_disabled && h.installed && h.state == ProviderState::AuthRequired);
+    if has_auth_required {
+        return (
+            BlockedReason::AuthRequired,
+            "no routable provider available; provider authentication is required",
+        );
+    }
+
+    let all_uninstalled_disabled_or_unavailable = health_records
+        .iter()
+        .all(|h| !h.installed || h.manually_disabled || h.state == ProviderState::Unavailable);
+    if all_uninstalled_disabled_or_unavailable {
+        return (
+            BlockedReason::NoInstalledProvider,
+            "no installed, enabled providers are available",
+        );
+    }
+
+    (
+        BlockedReason::NoAvailableProvider,
+        "all configured providers are unavailable or excluded",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use steadloop_core::{EffortLevel, ProviderState, TaskId, TaskState};
+    use steadloop_core::{EffortLevel, TaskId, TaskState};
 
     fn dummy_task(
         role: AgentRole,
@@ -229,5 +313,214 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn select_provider_classifies_mixed_unavailability_by_precedence() {
+        let router = TaskRouter::new();
+        let task = dummy_task(
+            AgentRole::Coder,
+            TaskComplexity::Medium,
+            RoutingPolicy::Balanced,
+        );
+
+        let mut rl = ProviderHealthRecord::unknown(ProviderId::ClaudeCode);
+        rl.installed = true;
+        rl.state = ProviderState::RateLimited;
+        rl.cooldown_until = Some(Utc::now() + chrono::Duration::seconds(60));
+
+        let mut auth = ProviderHealthRecord::unknown(ProviderId::Antigravity);
+        auth.installed = true;
+        auth.state = ProviderState::AuthRequired;
+
+        let mut disabled = ProviderHealthRecord::unknown(ProviderId::Codex);
+        disabled.installed = true;
+        disabled.manually_disabled = true;
+        disabled.state = ProviderState::Available;
+
+        // RateLimited + AuthRequired + disabled -> CooldownWaiting
+        let err = router
+            .select_provider(&task, &[rl.clone(), auth.clone(), disabled.clone()], &[])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SteadloopError::NoRoutableProvider {
+                reason: BlockedReason::CooldownWaiting,
+                ..
+            }
+        ));
+
+        // AuthRequired + disabled -> AuthRequired
+        rl.state = ProviderState::Unavailable;
+        let err = router
+            .select_provider(&task, &[rl.clone(), auth.clone(), disabled.clone()], &[])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SteadloopError::NoRoutableProvider {
+                reason: BlockedReason::AuthRequired,
+                ..
+            }
+        ));
+
+        // All disabled/uninstalled -> NoInstalledProvider
+        auth.state = ProviderState::Unavailable;
+        let err = router
+            .select_provider(&task, &[rl, auth, disabled], &[])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SteadloopError::NoRoutableProvider {
+                reason: BlockedReason::NoInstalledProvider,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn preferred_override_respects_routable_and_disabled_guards() {
+        let router = TaskRouter::new();
+        let task = dummy_task(
+            AgentRole::Coder,
+            TaskComplexity::Medium,
+            RoutingPolicy::Balanced,
+        );
+        let mut claude = ProviderHealthRecord::unknown(ProviderId::ClaudeCode);
+        claude.state = ProviderState::Available;
+        let mut agy = ProviderHealthRecord::unknown(ProviderId::Antigravity);
+        agy.state = ProviderState::Available;
+        agy.manually_disabled = true;
+
+        assert_eq!(
+            router
+                .select_provider_with_override(
+                    &task,
+                    &[claude.clone(), agy.clone()],
+                    &[],
+                    Some(&ProviderId::ClaudeCode),
+                )
+                .unwrap()
+                .provider,
+            ProviderId::ClaudeCode
+        );
+        assert!(matches!(
+            router.select_provider_with_override(
+                &task,
+                &[claude, agy],
+                &[],
+                Some(&ProviderId::Antigravity),
+            ),
+            Err(SteadloopError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn select_provider_falls_back_to_no_available_provider_when_installed_unknown_or_excluded() {
+        let router = TaskRouter::new();
+        let task = dummy_task(
+            AgentRole::Coder,
+            TaskComplexity::Medium,
+            RoutingPolicy::Balanced,
+        );
+
+        let mut unknown_installed = ProviderHealthRecord::unknown(ProviderId::ClaudeCode);
+        unknown_installed.installed = true;
+        unknown_installed.state = ProviderState::Unknown;
+
+        let err = router
+            .select_provider(&task, &[unknown_installed], &[])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SteadloopError::NoRoutableProvider {
+                reason: BlockedReason::NoAvailableProvider,
+                ..
+            }
+        ));
+
+        let mut excluded_avail = ProviderHealthRecord::unknown(ProviderId::Antigravity);
+        excluded_avail.installed = true;
+        excluded_avail.state = ProviderState::Available;
+
+        let err = router
+            .select_provider(&task, &[excluded_avail], &[ProviderId::Antigravity])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SteadloopError::NoRoutableProvider {
+                reason: BlockedReason::NoAvailableProvider,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn preferred_override_rejects_unroutable_missing_or_excluded_and_overrides_policy() {
+        let router = TaskRouter::new();
+        let task = dummy_task(
+            AgentRole::Architect,
+            TaskComplexity::Medium,
+            RoutingPolicy::PreferClaude,
+        );
+
+        let mut claude = ProviderHealthRecord::unknown(ProviderId::ClaudeCode);
+        claude.installed = true;
+        claude.state = ProviderState::Available;
+
+        let mut codex = ProviderHealthRecord::unknown(ProviderId::Codex);
+        codex.installed = true;
+        codex.state = ProviderState::Available;
+
+        let mut agy = ProviderHealthRecord::unknown(ProviderId::Antigravity);
+        agy.installed = true;
+        agy.state = ProviderState::RateLimited;
+        agy.cooldown_until = Some(Utc::now() + chrono::Duration::seconds(60));
+
+        // Override beats RoutingPolicy::PreferClaude when routable
+        assert_eq!(
+            router
+                .select_provider_with_override(
+                    &task,
+                    &[claude.clone(), codex.clone(), agy.clone()],
+                    &[],
+                    Some(&ProviderId::Codex),
+                )
+                .unwrap()
+                .provider,
+            ProviderId::Codex
+        );
+
+        // Rate-limited override -> Conflict
+        assert!(matches!(
+            router.select_provider_with_override(
+                &task,
+                &[claude.clone(), agy],
+                &[],
+                Some(&ProviderId::Antigravity),
+            ),
+            Err(SteadloopError::Conflict(_))
+        ));
+
+        // Excluded override -> Conflict
+        assert!(matches!(
+            router.select_provider_with_override(
+                &task,
+                &[claude.clone()],
+                &[ProviderId::ClaudeCode],
+                Some(&ProviderId::ClaudeCode),
+            ),
+            Err(SteadloopError::Conflict(_))
+        ));
+
+        // Missing from health_records -> Conflict
+        assert!(matches!(
+            router.select_provider_with_override(
+                &task,
+                &[claude],
+                &[],
+                Some(&ProviderId::Codex),
+            ),
+            Err(SteadloopError::Conflict(_))
+        ));
     }
 }
