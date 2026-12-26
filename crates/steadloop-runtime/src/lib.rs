@@ -273,6 +273,19 @@ impl RuntimeEngine {
         )
     }
 
+    pub fn pause_task(&self, _id: &TaskId) -> Result<TaskRecord> {
+        Err(SteadloopError::Conflict("pause not wired yet".into()))
+    }
+
+    pub fn handoff_task(
+        &self,
+        _id: &TaskId,
+        _target: Option<&str>,
+        _reason: Option<&str>,
+    ) -> Result<TaskRecord> {
+        Err(SteadloopError::Conflict("handoff not wired yet".into()))
+    }
+
     pub fn resume_task(&self, id: &TaskId) -> Result<TaskRecord> {
         let task = self.storage.get_task(id)?;
         if matches!(

@@ -1,9 +1,10 @@
+pub mod sse_client;
 pub mod updates;
 
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
         Response,
@@ -13,15 +14,16 @@ use axum::{
 };
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+pub use sse_client::{SseFrame, SseStream};
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 pub use steadloop_core::TaskConflictInfo;
 use steadloop_core::{
     AgentEvent, Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord,
-    ProviderHealthRecord, ProviderId, Result, SteadloopError, TaskId, TaskRecord, TaskSpec,
-    TaskState, UpdateInfo,
+    ProviderHealthRecord, ProviderId, Result, ResyncReason, ResyncRequired, SteadloopError,
+    StreamEnvelope, SyncSnapshot, TaskId, TaskRecord, TaskSpec, TaskState, UpdateInfo,
 };
 use steadloop_runtime::RuntimeEngine;
 use steadloop_worktree::{WorktreeDiff, WorktreeSnapshot};
@@ -118,12 +120,28 @@ pub struct SetRunCommandRequest {
     pub run_command: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HandoffTaskRequest {
+    pub target: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventsStreamQuery {
+    pub after_id: Option<String>,
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let protected = Router::new()
         .route("/status", get(handle_status))
+        .route("/sync/snapshot", get(handle_sync_snapshot))
         .route("/providers", get(handle_providers))
         .route("/providers/{id}/enable", post(handle_provider_enable))
         .route("/providers/{id}/disable", post(handle_provider_disable))
+        .route(
+            "/providers/{id}/reset-health",
+            post(handle_provider_reset_health),
+        )
         .route("/tasks", get(handle_list_tasks).post(handle_submit_task))
         .route("/tasks/conflicts", get(handle_task_conflicts))
         .route("/tasks/{id}", get(handle_get_task))
@@ -133,6 +151,8 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/events", get(handle_task_events))
         .route("/tasks/{id}/resume", post(handle_resume_task))
         .route("/tasks/{id}/cancel", post(handle_cancel_task))
+        .route("/tasks/{id}/pause", post(handle_pause_task))
+        .route("/tasks/{id}/handoff", post(handle_handoff_task))
         .route("/tasks/{id}/approve", post(handle_approve_task))
         .route("/tasks/{id}/request-changes", post(handle_request_changes))
         .route("/tasks/{id}/follow-up", post(handle_follow_up_task))
@@ -227,6 +247,13 @@ async fn handle_status(
     }))
 }
 
+async fn handle_sync_snapshot(
+    State(state): State<ApiState>,
+) -> std::result::Result<Json<SyncSnapshot>, (StatusCode, String)> {
+    let snap = state.engine.sync_snapshot().await.map_err(map_err)?;
+    Ok(Json(snap))
+}
+
 async fn handle_providers(
     State(state): State<ApiState>,
 ) -> std::result::Result<Json<Vec<ProviderHealthRecord>>, (StatusCode, String)> {
@@ -261,6 +288,19 @@ async fn handle_provider_disable(
         .set_provider_disabled(&pid, true)
         .map_err(map_err)?;
     Ok(Json(serde_json::json!({"ok": true, "provider": pid})))
+}
+
+async fn handle_provider_reset_health(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<ProviderHealthRecord>, (StatusCode, String)> {
+    let pid = ProviderId::parse(&id);
+    let rec = state
+        .engine
+        .reset_provider_health(&pid)
+        .await
+        .map_err(map_err)?;
+    Ok(Json(rec))
 }
 
 async fn handle_submit_task(
@@ -333,6 +373,29 @@ async fn handle_cancel_task(
 ) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
     let tid = TaskId::from_string(id);
     let task = state.engine.cancel_task(&tid).map_err(map_err)?;
+    Ok(Json(task))
+}
+
+async fn handle_pause_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state.engine.pause_task(&tid).map_err(map_err)?;
+    Ok(Json(task))
+}
+
+async fn handle_handoff_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    body: Option<Json<HandoffTaskRequest>>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let task = state
+        .engine
+        .handoff_task(&tid, req.target.as_deref(), req.reason.as_deref())
+        .map_err(map_err)?;
     Ok(Json(task))
 }
 
@@ -580,7 +643,6 @@ async fn handle_add_project(
 ) -> std::result::Result<Json<ProjectRecord>, (StatusCode, String)> {
     let proj = state
         .engine
-        .storage
         .add_project(&req.name, &req.repo_path, req.default_branch.as_deref())
         .map_err(map_err)?;
     Ok(Json(proj))
@@ -590,7 +652,7 @@ async fn handle_remove_project(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let removed = state.engine.storage.remove_project(&id).map_err(map_err)?;
+    let removed = state.engine.remove_project(&id).map_err(map_err)?;
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
@@ -601,31 +663,124 @@ async fn handle_set_project_run_command(
 ) -> std::result::Result<Json<ProjectRecord>, (StatusCode, String)> {
     let proj = state
         .engine
-        .storage
         .set_project_run_command(&id, req.run_command.as_deref())
         .map_err(map_err)?;
     Ok(Json(proj))
 }
 
+fn envelope_to_sse_event(env: &StreamEnvelope) -> Option<Event> {
+    let event_name = env.payload.event_name();
+    let wrapped = serde_json::to_value(&env.payload).ok()?;
+    let data = serde_json::to_string(&wrapped["data"]).ok()?;
+    Some(
+        Event::default()
+            .id(format!("{}:{}", env.epoch, env.seq))
+            .event(event_name)
+            .data(data),
+    )
+}
+
 async fn handle_events_stream(
     State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(q): Query<EventsStreamQuery>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
-    let rx = state.engine.subscribe_events();
-    let s = stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Ok(data) = serde_json::to_string(&ev) {
-                        let sse_ev = Event::default().event("agent_event").data(data);
-                        return Some((Ok(sse_ev), rx));
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            q.after_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let init = state.engine.subscribe_stream_from(last_event_id.as_deref());
+    let epoch = init.hello.epoch.clone();
+    let last_emitted_seq = init
+        .replay
+        .last()
+        .map(|e| e.seq)
+        .unwrap_or(init.hello.current_seq);
+
+    let mut initial_events: VecDeque<Event> = VecDeque::new();
+    if let Ok(hello_json) = serde_json::to_string(&init.hello) {
+        initial_events.push_back(
+            Event::default()
+                .id(format!("{}:{}", epoch, init.hello.current_seq))
+                .event("hello")
+                .data(hello_json),
+        );
+    }
+    if let Some(reason) = init.resync_reason {
+        let resync = ResyncRequired {
+            epoch: epoch.clone(),
+            current_seq: init.hello.current_seq,
+            reason,
+        };
+        if let Ok(resync_json) = serde_json::to_string(&resync) {
+            initial_events.push_back(
+                Event::default()
+                    .id(format!("{}:{}", epoch, init.hello.current_seq))
+                    .event("resync_required")
+                    .data(resync_json),
+            );
         }
-    });
-    Sse::new(s).keep_alive(KeepAlive::default())
+    }
+    for env in &init.replay {
+        if let Some(ev) = envelope_to_sse_event(env) {
+            initial_events.push_back(ev);
+        }
+    }
+
+    let keepalive_secs = state.engine.config.sse_keepalive_secs.max(1);
+    let engine = state.engine.clone();
+    let s = stream::unfold(
+        (initial_events, init.rx, last_emitted_seq, epoch, engine),
+        |(mut initial, mut rx, mut last_seq, epoch, engine)| async move {
+            if let Some(ev) = initial.pop_front() {
+                return Some((Ok(ev), (initial, rx, last_seq, epoch, engine)));
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(env) => {
+                        if env.seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = env.seq;
+                        if let Some(sse_ev) = envelope_to_sse_event(&env) {
+                            return Some((Ok(sse_ev), (initial, rx, last_seq, epoch, engine)));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let current_seq = engine.event_hub.current_seq();
+                        let resync = ResyncRequired {
+                            epoch: epoch.clone(),
+                            current_seq,
+                            reason: ResyncReason::Lagged,
+                        };
+                        if let Ok(data) = serde_json::to_string(&resync) {
+                            let sse_ev = Event::default()
+                                .id(format!("{}:{}", epoch, current_seq))
+                                .event("resync_required")
+                                .data(data);
+                            return Some((Ok(sse_ev), (initial, rx, last_seq, epoch, engine)));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+    Sse::new(s).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(keepalive_secs))
+            .text("keepalive"),
+    )
 }
 
 async fn handle_archive_task(
@@ -633,11 +788,7 @@ async fn handle_archive_task(
     Path(id): Path<String>,
 ) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
     let tid = TaskId::from_string(id);
-    let task = state
-        .engine
-        .storage
-        .set_task_archived(&tid, Some(chrono::Utc::now()))
-        .map_err(map_err)?;
+    let task = state.engine.archive_task(&tid).map_err(map_err)?;
     Ok(Json(task))
 }
 
@@ -646,78 +797,14 @@ async fn handle_unarchive_task(
     Path(id): Path<String>,
 ) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
     let tid = TaskId::from_string(id);
-    let task = state
-        .engine
-        .storage
-        .set_task_archived(&tid, None)
-        .map_err(map_err)?;
+    let task = state.engine.unarchive_task(&tid).map_err(map_err)?;
     Ok(Json(task))
 }
 
 async fn handle_task_conflicts(
     State(state): State<ApiState>,
 ) -> std::result::Result<Json<HashMap<String, TaskConflictInfo>>, (StatusCode, String)> {
-    let tasks = state.engine.storage.list_tasks(None).map_err(map_err)?;
-    let mut by_repo: HashMap<PathBuf, Vec<(String, Vec<String>)>> = HashMap::new();
-
-    for t in tasks {
-        if t.archived_at.is_some() || t.state.is_terminal() {
-            continue;
-        }
-        let Some(ref wt) = t.worktree_path else {
-            continue;
-        };
-        let Ok(snap) = state.engine.worktrees.inspect_worktree(wt) else {
-            continue;
-        };
-        if snap.changed_files.is_empty() {
-            continue;
-        }
-        let norm_repo = std::fs::canonicalize(&t.repo_path).unwrap_or(t.repo_path);
-        let changed: Vec<String> = snap
-            .changed_files
-            .into_iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        by_repo
-            .entry(norm_repo)
-            .or_default()
-            .push((t.id.to_string(), changed));
-    }
-
-    let mut out: HashMap<String, TaskConflictInfo> = HashMap::new();
-    for entries in by_repo.values() {
-        for i in 0..entries.len() {
-            for j in (i + 1)..entries.len() {
-                let (id_a, files_a) = &entries[i];
-                let (id_b, files_b) = &entries[j];
-                let overlap: Vec<String> = files_a
-                    .iter()
-                    .filter(|f| files_b.contains(f))
-                    .cloned()
-                    .collect();
-                if overlap.is_empty() {
-                    continue;
-                }
-                for (self_id, other_id) in [(id_a, id_b), (id_b, id_a)] {
-                    let info = out.entry(self_id.clone()).or_insert_with(|| TaskConflictInfo {
-                        conflicting_task_ids: Vec::new(),
-                        overlapping_files: Vec::new(),
-                    });
-                    if !info.conflicting_task_ids.contains(other_id) {
-                        info.conflicting_task_ids.push(other_id.clone());
-                    }
-                    for f in &overlap {
-                        if !info.overlapping_files.contains(f) {
-                            info.overlapping_files.push(f.clone());
-                        }
-                    }
-                    info.overlapping_files.sort();
-                }
-            }
-        }
-    }
-
+    let out = state.engine.compute_task_conflicts().map_err(map_err)?;
     Ok(Json(out))
 }
 
@@ -742,6 +829,10 @@ impl ApiClient {
         }
     }
 
+    pub fn reload_token(&mut self, token: String) {
+        self.token = token;
+    }
+
     pub async fn health(&self) -> bool {
         self.http
             .get(format!("{}/health", self.base_url))
@@ -755,8 +846,41 @@ impl ApiClient {
         self.get_json("/status").await
     }
 
+    pub async fn sync_snapshot(&self) -> Result<SyncSnapshot> {
+        self.get_json("/sync/snapshot").await
+    }
+
+    pub async fn subscribe_stream(&self, last_event_id: Option<&str>) -> Result<SseStream> {
+        let mut req = self
+            .http
+            .get(format!("{}/events/stream", self.base_url))
+            .bearer_auth(&self.token)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if let Some(id) = last_event_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("Last-Event-ID", id);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| SteadloopError::Provider(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
+            return Err(SteadloopError::Provider(format!("HTTP {status}: {text}")));
+        }
+        Ok(SseStream::from_response(resp))
+    }
+
     pub async fn providers(&self) -> Result<Vec<ProviderHealthRecord>> {
         self.get_json("/providers").await
+    }
+
+    pub async fn reset_provider_health(&self, id: &str) -> Result<ProviderHealthRecord> {
+        self.post_empty(&format!("/providers/{id}/reset-health"))
+            .await
     }
 
     pub async fn enable_provider(&self, id: &str) -> Result<serde_json::Value> {
@@ -785,6 +909,26 @@ impl ApiClient {
 
     pub async fn cancel_task(&self, id: &str) -> Result<TaskRecord> {
         self.post_empty(&format!("/tasks/{id}/cancel")).await
+    }
+
+    pub async fn pause_task(&self, id: &str) -> Result<TaskRecord> {
+        self.post_empty(&format!("/tasks/{id}/pause")).await
+    }
+
+    pub async fn handoff_task(
+        &self,
+        id: &str,
+        target: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord> {
+        self.post_json(
+            &format!("/tasks/{id}/handoff"),
+            &HandoffTaskRequest {
+                target: target.map(str::to_string),
+                reason: reason.map(str::to_string),
+            },
+        )
+        .await
     }
 
     pub async fn task_checkpoints(&self, id: &str) -> Result<Vec<Checkpoint>> {
@@ -1088,5 +1232,207 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sse_resp.status(), StatusCode::OK);
+    }
+
+    fn sample_spec() -> TaskSpec {
+        TaskSpec {
+            title: "SSE test".into(),
+            prompt: "Run SSE test".into(),
+            role: AgentRole::Coder,
+            complexity: TaskComplexity::Low,
+            effort: EffortLevel::Low,
+            repo_path: PathBuf::from("/tmp/repo"),
+            base_branch: None,
+            routing_policy: RoutingPolicy::Balanced,
+            idempotency_key: None,
+            acceptance_criteria: vec![],
+            depends_on: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_stream_sends_hello_and_replays_missed_events_by_last_event_id() {
+        let (addr, engine) = spawn_test_server().await;
+        let client = ApiClient::new(&addr, "test-token");
+        let snap = client.sync_snapshot().await.unwrap();
+        assert_eq!(snap.stream_seq, 0);
+
+        let t = engine.submit_task(&sample_spec()).unwrap();
+        let mut stream = client
+            .subscribe_stream(Some(&format!("{}:0", snap.epoch)))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, SseFrame::Hello(h) if !h.requires_resync && h.epoch == snap.epoch));
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            second,
+            SseFrame::Envelope(env) if matches!(env.payload, steadloop_core::StreamPayload::TaskUpdated(ref tr) if tr.id == t.id)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_stream_emits_agent_event_with_backward_compatible_data_and_id() {
+        let (addr, engine) = spawn_test_server().await;
+        let client = ApiClient::new(&addr, "test-token");
+        let snap = client.sync_snapshot().await.unwrap();
+
+        let agent_ev = AgentEvent {
+            task_id: TaskId::from_string("t-compat"),
+            execution_id: steadloop_core::ExecutionId::from_string("e-compat"),
+            attempt_number: 1,
+            seq: 1,
+            timestamp: chrono::Utc::now(),
+            provider: ProviderId::parse("claude"),
+            kind: steadloop_core::AgentEventKind::AssistantDelta {
+                text: "hello world".into(),
+                is_thinking: false,
+            },
+        };
+        engine
+            .event_hub
+            .publish(steadloop_core::StreamPayload::AgentEvent(agent_ev.clone()));
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/events/stream?after_id={}:0", snap.epoch))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut stream = SseStream::from_response(resp);
+        let _hello = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match frame {
+            SseFrame::Envelope(env) => {
+                assert_eq!(env.epoch, snap.epoch);
+                assert_eq!(env.seq, 1);
+                assert!(matches!(
+                    env.payload,
+                    steadloop_core::StreamPayload::AgentEvent(ref ev)
+                        if ev.task_id == agent_ev.task_id
+                            && matches!(
+                                ev.kind,
+                                steadloop_core::AgentEventKind::AssistantDelta { ref text, .. }
+                                    if text == "hello world"
+                            )
+                ));
+            }
+            other => panic!("expected Envelope(AgentEvent), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_stream_reports_epoch_mismatch_resync_required() {
+        let (addr, _engine) = spawn_test_server().await;
+        let client = ApiClient::new(&addr, "test-token");
+        let mut stream = client
+            .subscribe_stream(Some("stale-epoch:42"))
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, SseFrame::Hello(ref h) if h.requires_resync));
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            second,
+            SseFrame::Envelope(StreamEnvelope {
+                payload: steadloop_core::StreamPayload::ResyncRequired(ref rr),
+                ..
+            }) if rr.reason == ResyncReason::EpochChanged
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_stream_emits_resync_required_on_lagged() {
+        let (addr, engine) = spawn_test_server().await;
+        let client = ApiClient::new(&addr, "test-token");
+        let mut stream = client.subscribe_stream(None).await.unwrap();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, SseFrame::Hello(_)));
+
+        // Flood EventHub beyond broadcast capacity (1024) without draining the SSE stream
+        // so the server's broadcast::Receiver hits RecvError::Lagged.
+        for i in 0..1200 {
+            engine
+                .event_hub
+                .publish(steadloop_core::StreamPayload::ProjectRemoved {
+                    id: format!("p-{i}"),
+                    repo_path: PathBuf::from("/tmp/lag"),
+                });
+        }
+
+        let mut saw_lagged = false;
+        for _ in 0..10 {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let SseFrame::Envelope(StreamEnvelope {
+                payload: steadloop_core::StreamPayload::ResyncRequired(rr),
+                ..
+            }) = next
+            {
+                assert_eq!(rr.reason, ResyncReason::Lagged);
+                saw_lagged = true;
+                break;
+            }
+        }
+        assert!(saw_lagged, "expected ResyncRequired(Lagged) frame");
+    }
+
+    #[tokio::test]
+    async fn api_exposes_reset_health_pause_handoff_and_reload_token() {
+        let (addr, _engine) = spawn_test_server().await;
+        let mut client = ApiClient::new(&addr, "test-token");
+
+        let health = client.reset_provider_health("claude").await.unwrap();
+        assert_eq!(health.provider, ProviderId::parse("claude"));
+        assert!(!health.manually_disabled);
+
+        let pause_err = client.pause_task("missing").await.unwrap_err();
+        assert!(pause_err.to_string().contains("409"));
+
+        let handoff_err = client
+            .handoff_task("missing", Some("codex"), Some("manual"))
+            .await
+            .unwrap_err();
+        assert!(handoff_err.to_string().contains("409"));
+
+        client.reload_token("wrong-token".into());
+        let unauth = client.sync_snapshot().await.unwrap_err();
+        assert!(unauth.to_string().contains("401"));
     }
 }
