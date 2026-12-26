@@ -4,6 +4,16 @@
 
 A standalone, local-first, provider-agnostic **agent continuity runtime** written in Rust. Steadloop decouples software development tasks from any single AI coding agent or subscription so work survives rate limits, outages, and session boundaries.
 
+![Steadloop Overview](docs/media/steadloop-overview.png)
+
+---
+
+## Usage Walkthrough (24s Video)
+
+> **Watch the full MP4:** [docs/media/steadloop-usage.mp4](docs/media/steadloop-usage.mp4)
+
+![Steadloop Usage Walkthrough](docs/media/steadloop-usage.gif)
+
 ---
 
 ## Why Steadloop?
@@ -20,6 +30,8 @@ A standalone, local-first, provider-agnostic **agent continuity runtime** writte
 
 ## Quickstart
 
+See the full beginner-friendly guide in **[How to Use Steadloop (docs/USAGE.md)](docs/USAGE.md)**.
+
 ```bash
 # Build the workspace
 cargo build --release
@@ -30,17 +42,18 @@ cargo build --release
 # Start the persistent local daemon
 ./target/release/steadloop daemon start
 
+# Install Steadloop MCP into detected AI hosts (Claude Code, Antigravity, Codex)
+./target/release/steadloop integration install --host all --scope user
+
 # Launch the interactive TUI control center
 ./target/release/steadloop tui
-
-# Install Steadloop MCP into detected AI hosts (Claude Code, Antigravity, Codex)
-./target/release/steadloop integration install --host all --scope user --dry-run
 ```
 
 ---
 
 ## Documentation
 
+- **[How to Use Steadloop](docs/USAGE.md)** — Quickstart, failover walkthrough, MCP tools, CLI cheat sheet, and TUI guide
 - [Product Definition & Requirements](docs/PRODUCT.md)
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Execution Lifecycle, Failover & Recovery](docs/EXECUTION-LIFECYCLE.md)
