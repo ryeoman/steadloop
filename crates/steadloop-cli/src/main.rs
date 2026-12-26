@@ -69,11 +69,8 @@ enum Commands {
         #[command(subcommand)]
         action: McpAction,
     },
-    /// Launch the interactive Ratatui control center
-    Tui {
-        #[arg(long, default_value_t = 2000)]
-        refresh_ms: u64,
-    },
+    /// Launch the Steadloop desktop GUI
+    Gui,
 }
 
 #[derive(Subcommand)]
@@ -248,9 +245,23 @@ async fn main() -> Result<()> {
             let client = make_client(&cfg)?;
             steadloop_mcp::serve_stdio(client).await?;
         }
-        Commands::Tui { refresh_ms } => {
-            let client = make_client(&cfg)?;
-            steadloop_tui::run_tui(client, refresh_ms).await?;
+        Commands::Gui => {
+            let launched = if cfg!(target_os = "macos") {
+                std::process::Command::new("open")
+                    .args(["-a", "Steadloop"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            } else {
+                false
+            } || std::process::Command::new("steadloop-gui")
+                .spawn()
+                .is_ok();
+            if !launched {
+                println!(
+                    "Steadloop GUI app was not found.\nRun in dev mode with: npm --prefix crates/steadloop-gui run tauri dev"
+                );
+            }
         }
     }
 

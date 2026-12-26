@@ -21,7 +21,6 @@ steadloop-mcp = { path = "../steadloop-mcp" }
 steadloop-providers = { path = "../steadloop-providers" }
 steadloop-runtime = { path = "../steadloop-runtime" }
 steadloop-storage = { path = "../steadloop-storage" }
-steadloop-tui = { path = "../steadloop-tui" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

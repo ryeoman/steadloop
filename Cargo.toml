@@ -10,7 +10,6 @@ members = [
     "crates/steadloop-api",
     "crates/steadloop-hosts",
     "crates/steadloop-mcp",
-    "crates/steadloop-tui",
     "crates/steadloop-cli",
 ]
 
@@ -25,8 +24,6 @@ async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
-ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
