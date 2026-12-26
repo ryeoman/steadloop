@@ -11,6 +11,7 @@ members = [
     "crates/steadloop-hosts",
     "crates/steadloop-mcp",
     "crates/steadloop-cli",
+    "crates/steadloop-gui/src-tauri",
 ]
 
 [workspace.package]

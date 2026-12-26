@@ -1,0 +1,210 @@
+mod daemon;
+mod git;
+
+use daemon::EnsureDaemonResult;
+use git::GitDirInfo;
+use std::path::PathBuf;
+use steadloop_api::{
+    AddProjectRequest, ApiClient, DaemonStatus, TaskDetailResponse, TaskLogsResponse,
+};
+use steadloop_core::{
+    Checkpoint, ExecutionRecord, ProjectRecord, ProviderHealthRecord, TaskRecord, TaskSpec,
+};
+use steadloop_worktree::WorktreeDiff;
+use tauri::State;
+use tauri_plugin_dialog::DialogExt;
+
+struct GuiState {
+    client: ApiClient,
+}
+
+fn err_str(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+#[tauri::command]
+async fn ensure_daemon_running(state: State<'_, GuiState>) -> Result<EnsureDaemonResult, String> {
+    Ok(daemon::ensure_daemon_running(&state.client).await)
+}
+
+#[tauri::command]
+async fn get_daemon_status(state: State<'_, GuiState>) -> Result<DaemonStatus, String> {
+    state.client.status().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn list_projects(state: State<'_, GuiState>) -> Result<Vec<ProjectRecord>, String> {
+    state.client.list_projects().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn add_project(
+    state: State<'_, GuiState>,
+    name: String,
+    repo_path: String,
+    default_branch: Option<String>,
+) -> Result<ProjectRecord, String> {
+    state
+        .client
+        .add_project(&AddProjectRequest {
+            name,
+            repo_path: PathBuf::from(repo_path),
+            default_branch,
+        })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn remove_project(state: State<'_, GuiState>, id: String) -> Result<bool, String> {
+    let val = state.client.remove_project(&id).await.map_err(err_str)?;
+    Ok(val
+        .get("removed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true))
+}
+
+#[tauri::command]
+async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = tx.send(folder.map(|p| p.to_string()));
+    });
+    rx.await.map_err(err_str)
+}
+
+#[tauri::command]
+fn inspect_git_dir(path: String) -> GitDirInfo {
+    git::inspect_git_dir(&path)
+}
+
+#[tauri::command]
+async fn list_tasks(state: State<'_, GuiState>) -> Result<Vec<TaskRecord>, String> {
+    state.client.list_tasks().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_task_detail(
+    state: State<'_, GuiState>,
+    id: String,
+) -> Result<TaskDetailResponse, String> {
+    state.client.get_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_task_checkpoints(
+    state: State<'_, GuiState>,
+    id: String,
+) -> Result<Vec<Checkpoint>, String> {
+    state.client.task_checkpoints(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_task_diff(state: State<'_, GuiState>, id: String) -> Result<WorktreeDiff, String> {
+    state.client.task_diff(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_task_logs(
+    state: State<'_, GuiState>,
+    id: String,
+    offset: usize,
+) -> Result<TaskLogsResponse, String> {
+    state.client.task_logs(&id, offset).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn submit_task(state: State<'_, GuiState>, spec: TaskSpec) -> Result<TaskRecord, String> {
+    state.client.submit_task(&spec).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn resume_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
+    state.client.resume_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn cancel_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
+    state.client.cancel_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn approve_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
+    state.client.approve_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn request_changes(
+    state: State<'_, GuiState>,
+    id: String,
+    feedback: String,
+) -> Result<TaskRecord, String> {
+    state
+        .client
+        .request_changes(&id, &feedback)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn list_providers(
+    state: State<'_, GuiState>,
+) -> Result<Vec<ProviderHealthRecord>, String> {
+    state.client.providers().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn enable_provider(state: State<'_, GuiState>, id: String) -> Result<(), String> {
+    state.client.enable_provider(&id).await.map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn disable_provider(state: State<'_, GuiState>, id: String) -> Result<(), String> {
+    state.client.disable_provider(&id).await.map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_executions(
+    state: State<'_, GuiState>,
+    task_id: Option<String>,
+) -> Result<Vec<ExecutionRecord>, String> {
+    state
+        .client
+        .list_executions(task_id.as_deref())
+        .await
+        .map_err(err_str)
+}
+
+pub fn run() {
+    let client = daemon::make_api_client().expect("failed to load Steadloop configuration");
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(GuiState { client })
+        .invoke_handler(tauri::generate_handler![
+            ensure_daemon_running,
+            get_daemon_status,
+            list_projects,
+            add_project,
+            remove_project,
+            pick_directory,
+            inspect_git_dir,
+            list_tasks,
+            get_task_detail,
+            get_task_checkpoints,
+            get_task_diff,
+            get_task_logs,
+            submit_task,
+            resume_task,
+            cancel_task,
+            approve_task,
+            request_changes,
+            list_providers,
+            enable_provider,
+            disable_provider,
+            list_executions,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Steadloop desktop app");
+}
