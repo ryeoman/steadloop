@@ -614,4 +614,78 @@ mod tests {
         assert_eq!(settled.state, TaskState::Blocked);
         assert_eq!(settled.blocked_reason, Some(BlockedReason::CooldownWaiting));
     }
+
+    #[tokio::test]
+    async fn request_changes_notifies_scheduler_and_redispatches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        init_git_repo(&repo_dir);
+
+        let mut cfg = SteadloopConfig::for_home(tmp.path().join("home"));
+        cfg.scheduler_sweep_secs = 30;
+        let storage = Storage::open_in_memory().unwrap();
+        let mock = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+        mock.push_behavior(MockBehavior::Succeed {
+            output: "first pass".to_string(),
+            files_to_write: vec![("a.txt".to_string(), "1\n".to_string())],
+        });
+        mock.push_behavior(MockBehavior::Succeed {
+            output: "second pass".to_string(),
+            files_to_write: vec![("a.txt".to_string(), "2\n".to_string())],
+        });
+        let engine = Arc::new(RuntimeEngine::new(cfg, storage, vec![mock]));
+        engine.refresh_provider_health().await.unwrap();
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "Review Cycle".into(),
+                prompt: "Initial".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: repo_dir,
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = SchedulerLoop::spawn(Arc::clone(&engine), shutdown_rx);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let t = engine.storage.get_task(&task.id).unwrap();
+            if t.state == TaskState::ReviewRequired && t.attempt_count == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "first pass did not settle");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // request_changes should notify_scheduler() immediately (well under the 30s sweep).
+        let updated = engine.request_changes(&task.id, "please update").unwrap();
+        assert_eq!(updated.state, TaskState::Pending);
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let t = engine.storage.get_task(&task.id).unwrap();
+            if t.state == TaskState::ReviewRequired && t.attempt_count == 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "request_changes did not wake scheduler for second attempt; state={:?} attempt={}",
+                t.state,
+                t.attempt_count
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
 }

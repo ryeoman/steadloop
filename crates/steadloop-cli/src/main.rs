@@ -364,14 +364,29 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
                     .await
             });
 
-            wait_for_shutdown_signal().await;
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            #[cfg(unix)]
+            let mut sigint =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+            #[cfg(unix)]
+            recv_unix_shutdown_signal(&mut sigterm, &mut sigint).await;
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+
             tracing::info!("shutdown signal received, draining active tasks");
             let _ = shutdown_tx.send(true);
             let _ = api_shutdown_tx.send(());
 
             let (force_now_tx, force_now_rx) = tokio::sync::oneshot::channel::<()>();
             let force_watcher = tokio::spawn(async move {
-                wait_for_shutdown_signal().await;
+                #[cfg(unix)]
+                recv_unix_shutdown_signal(&mut sigterm, &mut sigint).await;
+                #[cfg(not(unix))]
+                let _ = tokio::signal::ctrl_c().await;
+
                 tracing::warn!("second shutdown signal received, forcing immediate handoff");
                 let _ = force_now_tx.send(());
             });
@@ -550,20 +565,14 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to register SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+#[cfg(unix)]
+async fn recv_unix_shutdown_signal(
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
     }
 }
 
