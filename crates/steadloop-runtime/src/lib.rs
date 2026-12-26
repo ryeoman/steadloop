@@ -1,4 +1,5 @@
 pub mod event_hub;
+pub mod scheduler;
 
 use chrono::Utc;
 use event_hub::{EventHub, SubscriptionInit};
@@ -46,6 +47,10 @@ pub struct RuntimeEngine {
     worktree_lock: tokio::sync::Mutex<()>,
     commit_publish_lock: std::sync::Mutex<()>,
     active_runs: std::sync::Mutex<HashMap<TaskId, ActiveRun>>,
+    in_flight_executions: std::sync::Mutex<HashSet<TaskId>>,
+    runs_drained_notify: Arc<tokio::sync::Notify>,
+    scheduler_notify: Arc<tokio::sync::Notify>,
+    shutting_down: std::sync::atomic::AtomicBool,
     pending_overrides: std::sync::Mutex<HashMap<TaskId, ProviderId>>,
     bypass_max_handoffs: std::sync::Mutex<HashSet<TaskId>>,
     live_sessions: Arc<RwLock<HashMap<TaskId, LiveSessionSnapshot>>>,
@@ -83,6 +88,10 @@ impl RuntimeEngine {
             worktree_lock: tokio::sync::Mutex::new(()),
             commit_publish_lock: std::sync::Mutex::new(()),
             active_runs: std::sync::Mutex::new(HashMap::new()),
+            in_flight_executions: std::sync::Mutex::new(HashSet::new()),
+            runs_drained_notify: Arc::new(tokio::sync::Notify::new()),
+            scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             pending_overrides: std::sync::Mutex::new(HashMap::new()),
             bypass_max_handoffs: std::sync::Mutex::new(HashSet::new()),
             live_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -96,6 +105,75 @@ impl RuntimeEngine {
 
     pub fn subscribe_stream_from(&self, last_event_id: Option<&str>) -> SubscriptionInit {
         self.event_hub.subscribe_from(last_event_id)
+    }
+
+    pub fn notify_scheduler(&self) {
+        self.scheduler_notify.notify_one();
+    }
+
+    pub async fn graceful_shutdown(&self, mut force_now_rx: tokio::sync::oneshot::Receiver<()>) {
+        use std::sync::atomic::Ordering;
+
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.event_hub.publish_daemon_shutting_down();
+
+        let has_in_flight = || {
+            !self
+                .in_flight_executions
+                .lock()
+                .expect("in_flight_executions poisoned")
+                .is_empty()
+        };
+
+        let mut forced = false;
+        if has_in_flight() {
+            let phase1_deadline =
+                tokio::time::Instant::now() + Duration::from_secs(self.config.shutdown_drain_secs);
+            loop {
+                if !has_in_flight() {
+                    return;
+                }
+                let notified = self.runs_drained_notify.notified();
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(phase1_deadline) => {
+                        break;
+                    }
+                    _ = &mut force_now_rx => {
+                        forced = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !has_in_flight() {
+            return;
+        }
+
+        let _ = forced;
+        let active_ids: Vec<TaskId> = self
+            .active_runs
+            .lock()
+            .expect("active_runs poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        for id in active_ids {
+            let _ = self.request_preemption(&id, PreemptionIntent::ShutdownHandoff);
+        }
+
+        let phase2_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.cancel_grace_secs + 2);
+        while has_in_flight() {
+            let notified = self.runs_drained_notify.notified();
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep_until(phase2_deadline) => {
+                    break;
+                }
+            }
+        }
     }
 
     pub async fn get_live_session(&self, task_id: &TaskId) -> Option<LiveSessionSnapshot> {
@@ -280,6 +358,7 @@ impl RuntimeEngine {
                 .publish(StreamPayload::TaskUpdated(task.clone()));
             task
         };
+        self.notify_scheduler();
         Ok(task)
     }
 
@@ -448,7 +527,7 @@ impl RuntimeEngine {
                 .expect("bypass_max_handoffs poisoned")
                 .insert(id.clone());
             let _ = self.storage.reset_cooldown_retry(id);
-            return self.transition_and_publish(
+            let updated = self.transition_and_publish(
                 id,
                 TaskState::Pending,
                 None,
@@ -456,7 +535,9 @@ impl RuntimeEngine {
                 None,
                 false,
                 false,
-            );
+            )?;
+            self.notify_scheduler();
+            return Ok(updated);
         }
         Ok(task)
     }
@@ -481,6 +562,7 @@ impl RuntimeEngine {
         self.append_task_log(id, "Task approved and marked Completed.");
         self.storage
             .append_audit_log("task_approved", Some(id.as_str()), &updated.title)?;
+        self.notify_scheduler();
         Ok(updated)
     }
 
@@ -534,6 +616,7 @@ impl RuntimeEngine {
         }
         self.storage
             .append_audit_log("task_follow_up", Some(id.as_str()), trimmed)?;
+        self.notify_scheduler();
         Ok(updated)
     }
 
@@ -935,14 +1018,10 @@ impl RuntimeEngine {
             DependencyStatus::Ready => {}
             DependencyStatus::Waiting(_) => return Ok(pre_task),
             DependencyStatus::BlockedByFailed(dep_id) => {
-                return self.transition_and_publish(
+                return self.block_task_with_reason(
                     task_id,
-                    TaskState::Blocked,
-                    None,
-                    None,
+                    BlockedReason::DependencyFailed,
                     Some(&format!("upstream dependency {dep_id} did not complete")),
-                    false,
-                    false,
                 );
             }
         }
@@ -954,6 +1033,29 @@ impl RuntimeEngine {
             pid,
             self.config.lease_duration_secs,
         )?;
+
+        struct InFlightGuard<'a> {
+            engine: &'a RuntimeEngine,
+            task_id: TaskId,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.engine
+                    .in_flight_executions
+                    .lock()
+                    .expect("in_flight_executions poisoned")
+                    .remove(&self.task_id);
+                self.engine.runs_drained_notify.notify_waiters();
+            }
+        }
+        self.in_flight_executions
+            .lock()
+            .expect("in_flight_executions poisoned")
+            .insert(task_id.clone());
+        let _in_flight_guard = InFlightGuard {
+            engine: self,
+            task_id: task_id.clone(),
+        };
 
         let res = self.execute_loop(task_id, delegation_depth).await;
         let _ = self.storage.release_lease(task_id, &self.worker_id);
@@ -969,20 +1071,42 @@ impl RuntimeEngine {
             if task.state.is_terminal() || task.state == TaskState::ReviewRequired {
                 return Ok(task);
             }
+            if self
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if matches!(task.state, TaskState::Assigned | TaskState::Running) {
+                    self.transition_and_publish(
+                        task_id,
+                        TaskState::Checkpointing,
+                        None,
+                        None,
+                        Some("daemon shutdown"),
+                        false,
+                        false,
+                    )?;
+                    return self.transition_and_publish(
+                        task_id,
+                        TaskState::Handoff,
+                        None,
+                        None,
+                        Some("daemon shutdown"),
+                        false,
+                        false,
+                    );
+                }
+                return Ok(task);
+            }
             let bypass_handoff_limit = self
                 .bypass_max_handoffs
                 .lock()
                 .expect("bypass_max_handoffs poisoned")
                 .remove(task_id);
             if !bypass_handoff_limit && task.handoff_count >= self.config.max_handoffs {
-                return self.transition_and_publish(
+                return self.block_task_with_reason(
                     task_id,
-                    TaskState::Blocked,
-                    None,
-                    None,
+                    BlockedReason::MaxHandoffsReached,
                     Some("max handoffs reached"),
-                    false,
-                    false,
                 );
             }
 
@@ -1016,6 +1140,9 @@ impl RuntimeEngine {
             ) {
                 Ok(d) => d,
                 Err(e) => {
+                    if let SteadloopError::NoRoutableProvider { reason, .. } = &e {
+                        return self.block_task_with_reason(task_id, *reason, Some(&e.to_string()));
+                    }
                     return self.transition_and_publish(
                         task_id,
                         TaskState::Blocked,
