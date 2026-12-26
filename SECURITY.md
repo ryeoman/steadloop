@@ -1,0 +1,28 @@
+# Security Policy
+
+## Local-First Security Model
+
+Steadloop is designed to run locally on a developer's workstation with strict isolation and billing boundaries:
+
+- **Loopback-only API**: `steadloopd` binds exclusively to `127.0.0.1` (default port `47821`) and requires a randomly generated bearer token stored at `~/.steadloop/auth.token` with `0600` permissions.
+- **Subscription-only billing guard**: When `billing.allow_api_fallback = false` (the default), Steadloop strips pay-per-token API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) from child provider environments so subscription quotas cannot silently fall back to paid API billing.
+- **Recursion protection**: Delegated provider executions receive an incremented `STEADLOOP_DELEGATION_DEPTH` and an empty MCP config so worker agents cannot recursively invoke Steadloop beyond `max_delegation_depth`.
+- **Workspace & permission safety**: Every task runs in an isolated Git worktree (`steadloop/<task-id>`). Steadloop never auto-merges unreviewed changes into the base branch and never enables `--dangerously-skip-permissions` by default.
+- **Credential hygiene**: Secrets and tokens are never stored in SQLite.
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` | Yes |
+
+## Reporting a Vulnerability
+
+Please **do not** open a public GitHub issue for security vulnerabilities.
+
+Instead, report security issues privately via GitHub Security Advisories on `ryeoman/steadloop` (or contact the maintainer directly) with:
+- A clear description of the vulnerability and affected component
+- Steps to reproduce or a minimal proof of concept
+- Potential impact (e.g., privilege escalation, credential leakage, unintended API billing, or arbitrary command execution)
+
+We will acknowledge receipt promptly and coordinate a fix before public disclosure.
