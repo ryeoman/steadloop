@@ -348,7 +348,8 @@ mod tests {
         assert_eq!(manual_after.blocked_reason, Some(BlockedReason::ManualPause));
 
         let resumed_after = engine.storage.get_task(&cooldown_task.id).unwrap();
-        assert_eq!(resumed_after.cooldown_retry_count, 1);
+        // Clean Succeeded attempt resets cooldown_retry_count back to 0.
+        assert_eq!(resumed_after.cooldown_retry_count, 0);
 
         let _ = shutdown_tx.send(true);
         let _ = handle.await;

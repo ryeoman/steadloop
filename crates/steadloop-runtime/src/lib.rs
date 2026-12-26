@@ -258,6 +258,7 @@ impl RuntimeEngine {
             self.event_hub
                 .publish(StreamPayload::ProviderHealthUpdated(all_health));
         }
+        self.notify_scheduler();
         Ok(fresh)
     }
 
@@ -292,6 +293,9 @@ impl RuntimeEngine {
         let all_health = self.storage.list_provider_health()?;
         self.event_hub
             .publish(StreamPayload::ProviderHealthUpdated(all_health));
+        if !disabled {
+            self.notify_scheduler();
+        }
         Ok(())
     }
 
@@ -427,16 +431,25 @@ impl RuntimeEngine {
             });
         }
         if task.state == TaskState::Blocked {
-            return self.block_task_with_reason(
+            let updated = self.block_task_with_reason(
                 id,
                 BlockedReason::ManualPause,
                 task.last_error.as_deref().or(Some("paused by user")),
-            );
+            )?;
+            self.storage
+                .append_audit_log("task_paused", Some(id.as_str()), &updated.title)?;
+            return Ok(updated);
         }
         if self.request_preemption(id, PreemptionIntent::PauseAndCheckpoint) {
+            self.storage
+                .append_audit_log("task_paused", Some(id.as_str()), &task.title)?;
             return Ok(task);
         }
-        self.block_task_with_reason(id, BlockedReason::ManualPause, Some("paused by user"))
+        let updated =
+            self.block_task_with_reason(id, BlockedReason::ManualPause, Some("paused by user"))?;
+        self.storage
+            .append_audit_log("task_paused", Some(id.as_str()), &updated.title)?;
+        Ok(updated)
     }
 
     pub fn handoff_task(
@@ -470,6 +483,9 @@ impl RuntimeEngine {
                 reason: reason.map(str::to_string),
             },
         ) {
+            let detail = reason.unwrap_or(&task.title);
+            self.storage
+                .append_audit_log("task_manual_handoff", Some(id.as_str()), detail)?;
             return Ok(task);
         }
 
@@ -512,6 +528,10 @@ impl RuntimeEngine {
                 .expect("pending_overrides poisoned")
                 .remove(id);
         }
+
+        let detail = reason.unwrap_or(&updated.title);
+        self.storage
+            .append_audit_log("task_manual_handoff", Some(id.as_str()), detail)?;
 
         Ok(updated)
     }
@@ -908,14 +928,10 @@ impl RuntimeEngine {
                 continue;
             }
 
-            let updated = self.transition_and_publish(
+            let updated = self.block_task_with_reason(
                 &task.id,
-                TaskState::Blocked,
-                None,
-                None,
+                BlockedReason::MissingWorktree,
                 Some("orphaned task missing worktree"),
-                false,
-                false,
             )?;
             reconciled.push(updated);
         }
@@ -1191,6 +1207,10 @@ impl RuntimeEngine {
             );
 
             let latest_cp = self.storage.latest_checkpoint(task_id)?;
+            let prev_changed_files_len = latest_cp
+                .as_ref()
+                .map(|c| c.changed_files.len())
+                .unwrap_or(0);
             let prompt = build_prompt(&task, latest_cp.as_ref());
             let exec_id = ExecutionId::new();
             let started_at = Utc::now();
@@ -1293,6 +1313,18 @@ impl RuntimeEngine {
                 event_tx: Some(event_tx),
             };
 
+            struct ActiveRunGuard<'a> {
+                engine: &'a RuntimeEngine,
+                task_id: TaskId,
+            }
+            impl Drop for ActiveRunGuard<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut runs) = self.engine.active_runs.lock() {
+                        runs.remove(&self.task_id);
+                    }
+                }
+            }
+
             {
                 let mut runs = self.active_runs.lock().expect("active_runs poisoned");
                 runs.insert(
@@ -1303,17 +1335,198 @@ impl RuntimeEngine {
                     },
                 );
             }
+            let active_run_guard = ActiveRunGuard {
+                engine: self,
+                task_id: task.id.clone(),
+            };
 
-            // Guard against cancel_task arriving between Assigned/Running transition and active_runs registration.
-            if self.storage.get_task(task_id)?.state == TaskState::Cancelled {
-                self.active_runs
+            // Guard against shutdown, cancel, pause, or handoff arriving between Running transition and provider.execute().
+            let current_task = self.storage.get_task(task_id)?;
+            let shutting_down = self
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if shutting_down || current_task.state != TaskState::Running {
+                let preemption = self
+                    .active_runs
                     .lock()
                     .expect("active_runs poisoned")
-                    .remove(task_id);
+                    .remove(task_id)
+                    .and_then(|r| r.intent);
+                drop(active_run_guard);
                 drop(req);
                 let _ = consumer_handle.await;
+
+                let (exec_status, exec_err) = if matches!(
+                    preemption,
+                    Some(PreemptionIntent::ShutdownHandoff)
+                ) || shutting_down
+                {
+                    (
+                        ExecutionStatus::Failed,
+                        Some("daemon shutting down".to_string()),
+                    )
+                } else if matches!(preemption, Some(PreemptionIntent::Cancel))
+                    || current_task.state == TaskState::Cancelled
+                {
+                    (
+                        ExecutionStatus::Cancelled,
+                        Some("execution cancelled".to_string()),
+                    )
+                } else {
+                    (
+                        ExecutionStatus::Cancelled,
+                        Some("preempted before execution".to_string()),
+                    )
+                };
+
+                let _ = self.storage.save_execution(&ExecutionRecord {
+                    id: exec_id.clone(),
+                    task_id: task.id.clone(),
+                    provider: decision.provider.clone(),
+                    model: model_label.clone(),
+                    status: exec_status,
+                    failure_kind: None,
+                    output: String::new(),
+                    changed_files: vec![],
+                    duration_ms: 0,
+                    attempt_number: task.attempt_count,
+                    provider_session_id: None,
+                    pid: None,
+                    started_at,
+                    finished_at: Some(Utc::now()),
+                });
+                let _ = record_and_broadcast_event(
+                    &self.storage,
+                    &self.live_sessions,
+                    &self.event_bus,
+                    &self.event_hub,
+                    task_id,
+                    &exec_id,
+                    task.attempt_count,
+                    &decision.provider,
+                    AgentEventKind::SessionFinished {
+                        status: exec_status,
+                        duration_ms: 0,
+                        error: exec_err,
+                    },
+                )
+                .await;
                 self.live_sessions.write().await.remove(task_id);
-                return self.storage.get_task(task_id);
+
+                if current_task.state == TaskState::Cancelled
+                    || matches!(preemption, Some(PreemptionIntent::Cancel))
+                {
+                    if current_task.state != TaskState::Cancelled {
+                        return self.transition_and_publish(
+                            task_id,
+                            TaskState::Cancelled,
+                            None,
+                            None,
+                            Some("cancelled by user"),
+                            false,
+                            false,
+                        );
+                    }
+                    return Ok(current_task);
+                }
+                if shutting_down
+                    || matches!(preemption, Some(PreemptionIntent::ShutdownHandoff))
+                {
+                    if current_task.state == TaskState::Running {
+                        self.transition_and_publish(
+                            task_id,
+                            TaskState::Checkpointing,
+                            None,
+                            None,
+                            Some("daemon shutdown"),
+                            false,
+                            false,
+                        )?;
+                        return self.transition_and_publish(
+                            task_id,
+                            TaskState::Handoff,
+                            None,
+                            None,
+                            Some("daemon shutdown"),
+                            false,
+                            false,
+                        );
+                    }
+                    return Ok(current_task);
+                }
+                match preemption {
+                    Some(PreemptionIntent::PauseAndCheckpoint)
+                        if current_task.state == TaskState::Running =>
+                    {
+                        self.transition_and_publish(
+                            task_id,
+                            TaskState::Checkpointing,
+                            None,
+                            None,
+                            Some("paused by user"),
+                            false,
+                            false,
+                        )?;
+                        return self.block_task_with_reason(
+                            task_id,
+                            BlockedReason::ManualPause,
+                            Some("paused by user"),
+                        );
+                    }
+                    Some(PreemptionIntent::HandoffTo { target, reason })
+                        if current_task.state == TaskState::Running =>
+                    {
+                        let reason_msg = reason
+                            .unwrap_or_else(|| "manual handoff requested".to_string());
+                        self.transition_and_publish(
+                            task_id,
+                            TaskState::Checkpointing,
+                            None,
+                            None,
+                            Some(&reason_msg),
+                            false,
+                            false,
+                        )?;
+                        self.transition_and_publish(
+                            task_id,
+                            TaskState::Handoff,
+                            target.as_ref(),
+                            None,
+                            Some(&reason_msg),
+                            false,
+                            true,
+                        )?;
+                        self.bypass_max_handoffs
+                            .lock()
+                            .expect("bypass_max_handoffs poisoned")
+                            .insert(task.id.clone());
+                        if let Some(t) = target {
+                            excluded.retain(|p| p != &t);
+                            self.pending_overrides
+                                .lock()
+                                .expect("pending_overrides poisoned")
+                                .insert(task.id.clone(), t);
+                        } else {
+                            let health_records = self.storage.list_provider_health()?;
+                            let mut candidate_excluded = excluded.clone();
+                            candidate_excluded.push(decision.provider.clone());
+                            if self
+                                .router
+                                .select_provider_with_override(
+                                    &current_task,
+                                    &health_records,
+                                    &candidate_excluded,
+                                    None,
+                                )
+                                .is_ok()
+                            {
+                                excluded.push(decision.provider.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    _ => return Ok(current_task),
+                }
             }
 
             let exec_res = provider.execute(req, cancel_rx).await;
@@ -1323,17 +1536,30 @@ impl RuntimeEngine {
                 .expect("active_runs poisoned")
                 .remove(task_id)
                 .and_then(|r| r.intent);
+            drop(active_run_guard);
             let result = exec_res?;
             let _ = consumer_handle.await;
             let finished_at = Utc::now();
             let snap = self.worktrees.inspect_worktree(&wt_info.worktree_path)?;
 
+            if result.status == ExecutionStatus::Succeeded
+                || snap.changed_files.len() > prev_changed_files_len
+            {
+                let _ = self.storage.reset_cooldown_retry(task_id);
+            }
+
             let current_task_state = self.storage.get_task(task_id)?.state;
             let is_cancelled = matches!(preemption, Some(PreemptionIntent::Cancel))
                 || current_task_state == TaskState::Cancelled
                 || (result.status == ExecutionStatus::Cancelled && preemption.is_none());
+            let is_shutdown_handoff =
+                matches!(preemption, Some(PreemptionIntent::ShutdownHandoff));
 
-            let effective_status = if is_cancelled || preemption.is_some() {
+            let effective_status = if is_cancelled {
+                ExecutionStatus::Cancelled
+            } else if is_shutdown_handoff {
+                ExecutionStatus::Failed
+            } else if preemption.is_some() {
                 ExecutionStatus::Cancelled
             } else {
                 result.status
@@ -1345,6 +1571,8 @@ impl RuntimeEngine {
             };
             let effective_error_msg = if is_cancelled {
                 Some("execution cancelled".to_string())
+            } else if is_shutdown_handoff {
+                Some("daemon shutting down".to_string())
             } else {
                 result.error_message.clone()
             };
@@ -1488,7 +1716,7 @@ impl RuntimeEngine {
                             None,
                             Some(&reason_msg),
                             false,
-                            false,
+                            true,
                         )?;
                         let _ = record_and_broadcast_event(
                             &self.storage,
@@ -1517,7 +1745,21 @@ impl RuntimeEngine {
                                 .expect("pending_overrides poisoned")
                                 .insert(task.id.clone(), t);
                         } else {
-                            excluded.push(decision.provider.clone());
+                            let health_records = self.storage.list_provider_health()?;
+                            let mut candidate_excluded = excluded.clone();
+                            candidate_excluded.push(decision.provider.clone());
+                            if self
+                                .router
+                                .select_provider_with_override(
+                                    &task,
+                                    &health_records,
+                                    &candidate_excluded,
+                                    None,
+                                )
+                                .is_ok()
+                            {
+                                excluded.push(decision.provider.clone());
+                            }
                         }
                         continue;
                     }
@@ -1679,6 +1921,7 @@ impl RuntimeEngine {
                 false,
             )?;
 
+            let increment_handoff = fk != FailureKind::RateLimit;
             self.transition_and_publish(
                 task_id,
                 TaskState::Handoff,
@@ -1686,7 +1929,7 @@ impl RuntimeEngine {
                 None,
                 Some(&err_msg),
                 false,
-                true,
+                increment_handoff,
             )?;
 
             let _ = record_and_broadcast_event(
@@ -1729,10 +1972,8 @@ impl RuntimeEngine {
         match fk {
             FailureKind::RateLimit => {
                 h.state = ProviderState::RateLimited;
-                h.cooldown_until = Some(
-                    Utc::now()
-                        + chrono::Duration::seconds(self.config.rate_limit_cooldown_secs as i64),
-                );
+                let cooldown_secs = self.config.rate_limit_cooldown_secs.max(30) as i64;
+                h.cooldown_until = Some(Utc::now() + chrono::Duration::seconds(cooldown_secs));
             }
             FailureKind::AuthError => {
                 h.state = ProviderState::AuthRequired;
@@ -2730,5 +2971,149 @@ mod tests {
                 .unwrap()
                 .contains_key(&task.id)
         );
+    }
+
+    #[tokio::test]
+    async fn c1_shutdown_before_execute_skips_provider_and_cleans_active_runs() {
+        let home = tempfile::TempDir::new().unwrap();
+        let repo = init_test_git_repo();
+        let cfg = SteadloopConfig::for_home(home.path());
+        let storage = Storage::open(&cfg.db_path).unwrap();
+        let provider = Arc::new(steadloop_providers::MockProvider::new(
+            ProviderId::ClaudeCode,
+        ));
+        provider.push_behavior(steadloop_providers::MockBehavior::Succeed {
+            output: "should not run".into(),
+            files_to_write: vec![],
+        });
+        let engine = Arc::new(RuntimeEngine::new(cfg, storage, vec![provider]));
+        engine.refresh_provider_health().await.unwrap();
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "Shutdown race".into(),
+                prompt: "Work".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: repo.path().to_path_buf(),
+                base_branch: Some("main".into()),
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+
+        engine
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let settled = engine.run_task_to_settlement(&task.id).await.unwrap();
+        assert!(engine.active_runs.lock().unwrap().is_empty());
+        assert_ne!(settled.state, TaskState::ReviewRequired);
+        assert!(engine
+            .storage
+            .list_executions(Some(&task.id))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn c1_abort_or_panic_in_execute_cleans_up_active_runs() {
+        let home = tempfile::TempDir::new().unwrap();
+        let repo = init_test_git_repo();
+        let cfg = SteadloopConfig::for_home(home.path());
+        let storage = Storage::open(&cfg.db_path).unwrap();
+        let provider = Arc::new(steadloop_providers::MockProvider::new(
+            ProviderId::ClaudeCode,
+        ));
+        provider.push_behavior(steadloop_providers::MockBehavior::DelaySucceed {
+            delay_ms: 5000,
+            ignore_cancel: true,
+            output: "never".into(),
+            files_to_write: vec![],
+        });
+        let engine = Arc::new(RuntimeEngine::new(cfg, storage, vec![provider]));
+        engine.refresh_provider_health().await.unwrap();
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "Abort cleanup".into(),
+                prompt: "Work".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: repo.path().to_path_buf(),
+                base_branch: Some("main".into()),
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+
+        let e = engine.clone();
+        let tid = task.id.clone();
+        let handle = tokio::spawn(async move { e.run_task_to_settlement(&tid).await });
+
+        for _ in 0..50 {
+            if engine.active_runs.lock().unwrap().contains_key(&task.id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(engine.active_runs.lock().unwrap().contains_key(&task.id));
+
+        handle.abort();
+        let _ = handle.await;
+        assert!(engine.active_runs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn i1_rate_limit_enforces_30s_cooldown_floor_and_i2_audit_logs() {
+        let home = tempfile::TempDir::new().unwrap();
+        let mut cfg = SteadloopConfig::for_home(home.path());
+        cfg.rate_limit_cooldown_secs = 5; // below 30s floor
+        let storage = Storage::open(&cfg.db_path).unwrap();
+
+        let engine = RuntimeEngine::new(cfg, storage, Vec::new());
+        engine
+            .update_health_on_failure(&ProviderId::ClaudeCode, FailureKind::RateLimit, "429")
+            .unwrap();
+        let health = engine
+            .storage
+            .get_provider_health(&ProviderId::ClaudeCode)
+            .unwrap()
+            .unwrap();
+        let remaining = health
+            .cooldown_until
+            .unwrap()
+            .signed_duration_since(Utc::now())
+            .num_seconds();
+        assert!(remaining >= 25, "expected >=30s cooldown floor, got {remaining}s");
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "Audit log check".into(),
+                prompt: "Work".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+        engine.pause_task(&task.id).unwrap();
+        engine
+            .handoff_task(&task.id, None, Some("manual switch"))
+            .unwrap();
+        let logs = engine.storage.list_audit_logs(10).unwrap();
+        let actions: Vec<&str> = logs.iter().map(|l| l.0.as_str()).collect();
+        assert!(actions.contains(&"task_paused"));
+        assert!(actions.contains(&"task_manual_handoff"));
     }
 }

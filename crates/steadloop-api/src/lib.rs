@@ -122,6 +122,7 @@ pub struct SetRunCommandRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HandoffTaskRequest {
+    #[serde(alias = "target_provider")]
     pub target: Option<String>,
     pub reason: Option<String>,
 }
@@ -767,6 +768,7 @@ async fn handle_events_stream(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let current_seq = engine.event_hub.current_seq();
+                        last_seq = last_seq.max(current_seq);
                         let resync = ResyncRequired {
                             epoch: epoch.clone(),
                             current_seq,

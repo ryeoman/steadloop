@@ -18,6 +18,7 @@ import {
 import { api } from "../api/client";
 import type {
   AgentEvent,
+  BlockedReason,
   Checkpoint,
   ExecutionRecord,
   LiveSessionSnapshot,
@@ -36,6 +37,27 @@ import {
 } from "./TaskList";
 
 type InspectorTab = "output" | "diff" | "checkpoints" | "prompt";
+
+function formatBlockedReason(reason: BlockedReason): string {
+  switch (reason) {
+    case "auth_required":
+      return "Auth required";
+    case "manual_pause":
+      return "Paused";
+    case "cooldown_waiting":
+      return "Waiting for cooldown";
+    case "no_available_provider":
+      return "No available provider";
+    case "no_installed_provider":
+      return "No installed provider";
+    case "dependency_failed":
+      return "Dependency failed";
+    case "max_handoffs_reached":
+      return "Max handoffs reached";
+    case "missing_worktree":
+      return "Missing worktree";
+  }
+}
 
 interface TaskInspectorProps {
   task: TaskRecord | null;
@@ -118,7 +140,7 @@ export function TaskInspector({
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [diff, setDiff] = useState<WorktreeDiff | null>(null);
   const [logs, setLogs] = useState<string>("");
-  const [logOffset, setLogOffset] = useState<number>(0);
+  const [rawView, setRawView] = useState<boolean>(false);
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [liveSession, setLiveSession] = useState<LiveSessionSnapshot | null>(null);
   const [executions, setExecutions] = useState<ExecutionRecord[]>([]);
@@ -130,6 +152,7 @@ export function TaskInspector({
   const maxKnownSeqRef = useRef<Map<string, number>>(new Map());
   const diffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastToolSeqRef = useRef<number>(0);
+  const logOffsetRef = useRef<number>(0);
 
   const activeTaskId = task?.id ?? null;
   const isLiveStream = streamMode === "live";
@@ -146,7 +169,7 @@ export function TaskInspector({
       maxKnownSeqRef.current.set(activeTaskId, 0);
     }
     setLogs("");
-    setLogOffset(0);
+    logOffsetRef.current = 0;
     setEvents([]);
     setLiveSession(null);
     setExecutions([]);
@@ -343,11 +366,11 @@ export function TaskInspector({
     };
   }, [activeTaskId, isLiveStream, task?.state, scheduleDiffRefresh]);
 
-  // Raw log fetch (poll ONLY when stream is NOT live)
+  // Raw log fetch (poll ONLY when tab === "output" AND rawView is active)
   useEffect(() => {
-    if (!activeTaskId) return;
+    if (!activeTaskId || tab !== "output" || !rawView) return;
     let cancelled = false;
-    let currentOffset = logOffset;
+    let currentOffset = logOffsetRef.current;
 
     const pollLogs = async () => {
       try {
@@ -358,7 +381,7 @@ export function TaskInspector({
         }
         if (res.offset !== currentOffset) {
           currentOffset = res.offset;
-          setLogOffset(res.offset);
+          logOffsetRef.current = res.offset;
         }
       } catch {
         // Ignore transient log polling errors
@@ -380,7 +403,7 @@ export function TaskInspector({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [activeTaskId, isLiveStream, task?.state]);
+  }, [activeTaskId, tab, rawView, isLiveStream, task?.state]);
 
   if (!task) {
     return (
@@ -480,6 +503,18 @@ export function TaskInspector({
               <span className={stateBadgeClass(currentTask.state)}>
                 {formatStateLabel(currentTask.state)}
               </span>
+              {currentTask.state === "BLOCKED" && currentTask.blocked_reason && (
+                <span
+                  className="badge"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {formatBlockedReason(currentTask.blocked_reason)}
+                </span>
+              )}
             </div>
 
             <div
@@ -513,17 +548,21 @@ export function TaskInspector({
 
           {/* Contextual Actions */}
           <div style={{ display: "flex", gap: 8, flexShrink: 0, position: "relative" }}>
-            {active && (
+            {(active ||
+              (currentTask.state === "BLOCKED" &&
+                currentTask.blocked_reason === "manual_pause")) && (
               <>
-                <button
-                  className="btn"
-                  disabled={actionBusy}
-                  onClick={() => runAction(() => api.pauseTask(currentTask.id))}
-                  title="Pause task and preserve checkpoint"
-                >
-                  <Pause size={13} />
-                  Pause
-                </button>
+                {active && (
+                  <button
+                    className="btn"
+                    disabled={actionBusy}
+                    onClick={() => runAction(() => api.pauseTask(currentTask.id))}
+                    title="Pause task and preserve checkpoint"
+                  >
+                    <Pause size={13} />
+                    Pause
+                  </button>
+                )}
                 <div style={{ position: "relative" }}>
                   <button
                     className="btn"
@@ -620,15 +659,18 @@ export function TaskInspector({
                     </div>
                   )}
                 </div>
-                <button
-                  className="btn btn-danger"
-                  disabled={actionBusy}
-                  onClick={() => runAction(() => api.cancelTask(currentTask.id))}
-                >
-                  <XCircle size={13} />
-                  Stop
-                </button>
               </>
+            )}
+
+            {active && (
+              <button
+                className="btn btn-danger"
+                disabled={actionBusy}
+                onClick={() => runAction(() => api.cancelTask(currentTask.id))}
+              >
+                <XCircle size={13} />
+                Stop
+              </button>
             )}
 
             {currentTask.state === "BLOCKED" && (
@@ -789,6 +831,8 @@ export function TaskInspector({
             executions={executions}
             rawLogs={logs}
             followUpBusy={actionBusy}
+            viewMode={rawView ? "raw" : "timeline"}
+            onViewModeChange={(m) => setRawView(m === "raw")}
             onFollowUp={async (msg) => {
               await runAction(() => api.followUpTask(currentTask.id, msg));
             }}

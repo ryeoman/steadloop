@@ -1181,6 +1181,25 @@ impl Storage {
         Ok(())
     }
 
+    pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<(String, Option<String>, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_type, entity_id, details FROM audit_logs ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         let id: String = row.get("id")?;
         let role_s: String = row.get("role")?;

@@ -216,6 +216,12 @@ impl Supervisor {
                     LoopControl::Shutdown => return,
                     LoopControl::Continue => continue,
                 }
+            } else if mode == StreamMode::Offline {
+                let action = self.run_offline_step().await;
+                match action {
+                    LoopControl::Shutdown => return,
+                    LoopControl::Continue => continue,
+                }
             }
 
             let last_event_id = {
@@ -234,8 +240,6 @@ impl Supervisor {
                             requires_resync,
                         } => {
                             let connected_at = Instant::now();
-                            self.consecutive_failures = 0;
-                            self.outage_started_at = None;
 
                             let needs_initial_sync = {
                                 let mut guard = self.state.write().await;
@@ -245,8 +249,16 @@ impl Supervisor {
                             };
 
                             if needs_initial_sync {
-                                let _ = self.perform_sync_snapshot().await;
+                                if let Err(err) = self.perform_sync_snapshot().await {
+                                    if self.record_failure_and_sleep(&err).await {
+                                        return;
+                                    }
+                                    continue;
+                                }
                             }
+
+                            self.consecutive_failures = 0;
+                            self.outage_started_at = None;
 
                             {
                                 let mut guard = self.state.write().await;
@@ -284,6 +296,14 @@ impl Supervisor {
                     self.enter_polling_fallback("stream_unsupported", Some(err))
                         .await;
                 }
+                Err(SubscribeError::AuthFailed(err)) => {
+                    self.enter_polling_fallback_with_probe(
+                        "auth_failed",
+                        Some(err),
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                }
                 Err(SubscribeError::Other(err)) => {
                     if self.record_failure_and_sleep(&err).await {
                         return;
@@ -300,6 +320,25 @@ impl Supervisor {
                 self.emit_state().await;
             }
             Err(err) => {
+                let is_special_fallback = matches!(
+                    self.state.read().await.reason.as_deref(),
+                    Some("stream_unsupported") | Some("auth_failed")
+                );
+                let healthy = if is_special_fallback {
+                    true
+                } else {
+                    self.client.read().await.health().await
+                };
+                if !healthy {
+                    let mut guard = self.state.write().await;
+                    guard.mode = StreamMode::Offline;
+                    guard.reason = Some("daemon_unreachable".to_string());
+                    guard.last_error = Some(err);
+                    guard.next_retry_at = None;
+                    drop(guard);
+                    self.emit_state().await;
+                    return LoopControl::Continue;
+                }
                 let mut guard = self.state.write().await;
                 guard.last_error = Some(err);
                 drop(guard);
@@ -335,8 +374,40 @@ impl Supervisor {
         }
     }
 
+    async fn run_offline_step(&mut self) -> LoopControl {
+        let healthy = self.client.read().await.health().await;
+        if healthy {
+            self.consecutive_failures = 0;
+            self.outage_started_at = None;
+            {
+                let mut guard = self.state.write().await;
+                guard.mode = StreamMode::Connecting;
+                guard.reason = None;
+                guard.next_retry_at = None;
+            }
+            self.emit_state().await;
+            return LoopControl::Continue;
+        }
+
+        tokio::select! {
+            _ = self.shutdown_rx.changed() => LoopControl::Shutdown,
+            _ = self.resync_notify.notified() => LoopControl::Continue,
+            _ = tokio::time::sleep(self.config.polling_interval) => LoopControl::Continue,
+        }
+    }
+
     async fn enter_polling_fallback(&mut self, reason: &str, last_error: Option<String>) {
-        self.next_probe_at = Instant::now() + self.config.sse_probe_interval;
+        self.enter_polling_fallback_with_probe(reason, last_error, self.config.sse_probe_interval)
+            .await;
+    }
+
+    async fn enter_polling_fallback_with_probe(
+        &mut self,
+        reason: &str,
+        last_error: Option<String>,
+        probe_interval: Duration,
+    ) {
+        self.next_probe_at = Instant::now() + probe_interval;
         {
             let mut guard = self.state.write().await;
             guard.mode = StreamMode::PollingFallback;
@@ -351,6 +422,18 @@ impl Supervisor {
 
     /// Returns `true` if shutdown was requested during backoff sleep.
     async fn record_failure_and_sleep(&mut self, err: &str) -> bool {
+        let healthy = self.client.read().await.health().await;
+        if !healthy {
+            let mut guard = self.state.write().await;
+            guard.mode = StreamMode::Offline;
+            guard.reason = Some("daemon_unreachable".to_string());
+            guard.last_error = Some(err.to_string());
+            guard.next_retry_at = None;
+            drop(guard);
+            self.emit_state().await;
+            return false;
+        }
+
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let outage_start = *self.outage_started_at.get_or_insert_with(Instant::now);
 
@@ -445,7 +528,10 @@ impl Supervisor {
                 _ = self.resync_notify.notified() => {
                     self.flush_agent_events(&mut agent_buf);
                     flush_deadline = None;
-                    let _ = self.perform_sync_snapshot().await;
+                    if let Err(err) = self.perform_sync_snapshot().await {
+                        self.state.write().await.last_error = Some(err);
+                        return false;
+                    }
                     self.emit_state().await;
                 }
                 _ = &mut flush_fut => {
@@ -468,13 +554,22 @@ impl Supervisor {
                             guard.last_frame_at = Some(Utc::now());
                             drop(guard);
                             if h.requires_resync {
-                                let _ = self.perform_sync_snapshot().await;
+                                if let Err(err) = self.perform_sync_snapshot().await {
+                                    self.flush_agent_events(&mut agent_buf);
+                                    self.state.write().await.last_error = Some(err);
+                                    return false;
+                                }
                             }
                             self.emit_state().await;
                         }
                         Some(Ok(SseFrame::Envelope(env))) => {
                             {
                                 let mut guard = self.state.write().await;
+                                if guard.epoch.as_deref() == Some(env.epoch.as_str())
+                                    && env.seq <= guard.last_event_seq
+                                {
+                                    continue;
+                                }
                                 guard.epoch = Some(env.epoch);
                                 guard.last_event_seq = env.seq;
                                 guard.last_frame_at = Some(Utc::now());
@@ -512,7 +607,11 @@ impl Supervisor {
                                 }
                                 StreamPayload::ResyncRequired(resync) => {
                                     emit_typed(&*self.sink, EVENT_RESYNC_REQUIRED, &resync);
-                                    let _ = self.perform_sync_snapshot().await;
+                                    if let Err(err) = self.perform_sync_snapshot().await {
+                                        self.flush_agent_events(&mut agent_buf);
+                                        self.state.write().await.last_error = Some(err);
+                                        return false;
+                                    }
                                     self.emit_state().await;
                                 }
                             }
@@ -564,12 +663,19 @@ impl Supervisor {
         let client = self.client.read().await.clone();
         match client.subscribe_stream(last_event_id).await {
             Ok(s) => Ok(s),
-            Err(e) if is_unauthorized(&e) && try_reload_token(&self.client).await => {
-                let reloaded = self.client.read().await.clone();
-                reloaded
-                    .subscribe_stream(last_event_id)
-                    .await
-                    .map_err(classify_subscribe_err)
+            Err(e) if is_unauthorized(&e) => {
+                if try_reload_token(&self.client).await {
+                    let reloaded = self.client.read().await.clone();
+                    match reloaded.subscribe_stream(last_event_id).await {
+                        Ok(s) => Ok(s),
+                        Err(e2) if is_unauthorized(&e2) => {
+                            Err(SubscribeError::AuthFailed(e2.to_string()))
+                        }
+                        Err(e2) => Err(classify_subscribe_err(e2)),
+                    }
+                } else {
+                    Err(SubscribeError::AuthFailed(e.to_string()))
+                }
             }
             Err(e) => Err(classify_subscribe_err(e)),
         }
@@ -602,12 +708,13 @@ enum HandshakeOutcome {
 
 enum SubscribeError {
     Unsupported(String),
+    AuthFailed(String),
     Other(String),
 }
 
 fn classify_subscribe_err(e: SteadloopError) -> SubscribeError {
     let msg = e.to_string();
-    if msg.contains("HTTP 404") || msg.contains("HTTP 501") {
+    if msg.contains("HTTP 404") || msg.contains("HTTP 405") || msg.contains("HTTP 501") {
         SubscribeError::Unsupported(msg)
     } else {
         SubscribeError::Other(msg)
@@ -816,6 +923,332 @@ mod tests {
         };
 
         assert_eq!(batch_len, 3);
+        handle.shutdown();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn c2_initial_snapshot_error_stays_out_of_live_and_preserves_last_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.starts_with("GET /events/stream") {
+                        let hello = serde_json::json!({
+                            "epoch": "ep-1",
+                            "current_seq": 0,
+                            "server_version": "0.6.0",
+                            "replay_count": 0,
+                            "requires_resync": true
+                        });
+                        let body = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: hello\ndata: {hello}\n\n"
+                        );
+                        let _ = sock.write_all(body.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else if req.starts_with("GET /sync/snapshot") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail",
+                            )
+                            .await;
+                    } else if req.starts_with("GET /health") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(RwLock::new(ApiClient::new(
+            &format!("http://{addr}"),
+            "test-token",
+        )));
+        let sink = Arc::new(RecordingSink::default());
+        let mut cfg = SupervisorConfig::default();
+        cfg.failures_fallback_threshold = 2;
+        let handle = StreamSupervisorHandle::spawn_with_sink(client, sink.clone(), cfg);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let st = loop {
+            let st = handle.status().await;
+            if st.mode == StreamMode::PollingFallback && st.last_error.is_some() {
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PollingFallback after snapshot error, last state: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        assert_ne!(st.mode, StreamMode::Live);
+        assert!(st.last_error.is_some());
+        handle.shutdown();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn c2_health_failure_enters_offline_and_recovers_to_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let health_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let health_flag = health_ok.clone();
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let flag = health_flag.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.starts_with("GET /health") {
+                        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    } else if flag.load(std::sync::atomic::Ordering::SeqCst)
+                        && req.starts_with("GET /events/stream")
+                    {
+                        let hello = serde_json::json!({
+                            "epoch": "ep-1",
+                            "current_seq": 0,
+                            "server_version": "0.6.0",
+                            "replay_count": 0,
+                            "requires_resync": false
+                        });
+                        let body = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: hello\ndata: {hello}\n\n"
+                        );
+                        let _ = sock.write_all(body.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else if flag.load(std::sync::atomic::Ordering::SeqCst)
+                        && req.starts_with("GET /sync/snapshot")
+                    {
+                        let snap = serde_json::json!({
+                            "epoch": "ep-1",
+                            "stream_seq": 0,
+                            "server_version": "0.6.0",
+                            "tasks": [],
+                            "projects": [],
+                            "providers": [],
+                            "active_sessions": {},
+                            "conflicts": {}
+                        });
+                        let json = snap.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            json.len(),
+                            json
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(RwLock::new(ApiClient::new(
+            &format!("http://{addr}"),
+            "test-token",
+        )));
+        let sink = Arc::new(RecordingSink::default());
+        let mut cfg = SupervisorConfig::default();
+        cfg.polling_interval = Duration::from_millis(50);
+        let handle = StreamSupervisorHandle::spawn_with_sink(client, sink.clone(), cfg);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = handle.status().await;
+            if st.mode == StreamMode::Offline {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Offline, last state: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Bring /health back up -> should recover out of Offline into Live
+        health_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = handle.status().await;
+            if st.mode == StreamMode::Live {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Live recovery, last state: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        handle.shutdown();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn c2_stale_envelope_seq_le_last_event_seq_dropped_in_drive_live_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.starts_with("GET /events/stream") {
+                        let hello = serde_json::json!({
+                            "epoch": "ep-1",
+                            "current_seq": 5,
+                            "server_version": "0.6.0",
+                            "replay_count": 0,
+                            "requires_resync": true
+                        });
+                        let mut body = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: hello\ndata: {hello}\n\n"
+                        );
+                        // Send stale seq 3 (<= snapshot stream_seq 5) and fresh seq 6
+                        for seq in [3u64, 6u64] {
+                            let ev = AgentEvent {
+                                seq,
+                                task_id: steadloop_core::TaskId("t1".to_string()),
+                                execution_id: steadloop_core::ExecutionId("e1".to_string()),
+                                attempt_number: 1,
+                                provider: steadloop_core::ProviderId::ClaudeCode,
+                                timestamp: Utc::now(),
+                                kind: steadloop_core::AgentEventKind::AssistantDelta {
+                                    text: format!("seq-{seq}"),
+                                    is_thinking: false,
+                                },
+                            };
+                            let json = serde_json::to_string(&ev).expect("serialize");
+                            body.push_str(&format!("id: ep-1:{seq}\nevent: agent_event\ndata: {json}\n\n"));
+                        }
+                        let _ = sock.write_all(body.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else if req.starts_with("GET /sync/snapshot") {
+                        let snap = serde_json::json!({
+                            "epoch": "ep-1",
+                            "stream_seq": 5,
+                            "server_version": "0.6.0",
+                            "tasks": [],
+                            "projects": [],
+                            "providers": [],
+                            "active_sessions": {},
+                            "conflicts": {}
+                        });
+                        let json = snap.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            json.len(),
+                            json
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(RwLock::new(ApiClient::new(
+            &format!("http://{addr}"),
+            "test-token",
+        )));
+        let sink = Arc::new(RecordingSink::default());
+        let handle = StreamSupervisorHandle::spawn_with_sink(
+            client,
+            sink.clone(),
+            SupervisorConfig::default(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let seqs: Vec<u64> = loop {
+            let events = sink.events.lock().expect("lock");
+            if let Some((_, payload)) = events.iter().find(|(name, _)| name == EVENT_AGENT_EVENTS)
+            {
+                let arr = payload.as_array().cloned().unwrap_or_default();
+                break arr
+                    .iter()
+                    .filter_map(|v| v.get("seq").and_then(|s| s.as_u64()))
+                    .collect();
+            }
+            drop(events);
+            assert!(Instant::now() < deadline, "timed out waiting for agent_events");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        assert_eq!(seqs, vec![6]);
+        assert_eq!(handle.status().await.last_event_seq, 6);
+        handle.shutdown();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn i6_401_token_reload_failure_enters_polling_fallback_with_auth_failed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.starts_with("GET /health") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(RwLock::new(ApiClient::new(
+            &format!("http://{addr}"),
+            "bad-token",
+        )));
+        let sink = Arc::new(RecordingSink::default());
+        let handle = StreamSupervisorHandle::spawn_with_sink(
+            client,
+            sink.clone(),
+            SupervisorConfig::default(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let st = loop {
+            let st = handle.status().await;
+            if st.mode == StreamMode::PollingFallback {
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PollingFallback on 401, last state: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        assert_eq!(st.reason.as_deref(), Some("auth_failed"));
         handle.shutdown();
         server_task.abort();
     }

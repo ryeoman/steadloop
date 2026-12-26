@@ -26,7 +26,7 @@ import type {
 } from "../types/steadloop";
 import { MarkdownContent } from "./MarkdownContent";
 
-type SessionViewMode = "timeline" | "raw";
+export type SessionViewMode = "timeline" | "raw";
 
 interface SessionTimelineProps {
   active: boolean;
@@ -37,6 +37,8 @@ interface SessionTimelineProps {
   rawLogs: string;
   followUpBusy: boolean;
   onFollowUp: (message: string) => Promise<void>;
+  viewMode?: SessionViewMode;
+  onViewModeChange?: (mode: SessionViewMode) => void;
 }
 
 type TimelineItem =
@@ -495,8 +497,15 @@ export function SessionTimeline({
   rawLogs,
   followUpBusy,
   onFollowUp,
+  viewMode: controlledViewMode,
+  onViewModeChange,
 }: SessionTimelineProps) {
-  const [viewMode, setViewMode] = useState<SessionViewMode>("timeline");
+  const [internalViewMode, setInternalViewMode] = useState<SessionViewMode>("timeline");
+  const viewMode = controlledViewMode ?? internalViewMode;
+  const setViewMode = (mode: SessionViewMode) => {
+    setInternalViewMode(mode);
+    onViewModeChange?.(mode);
+  };
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [copiedResume, setCopiedResume] = useState(false);
