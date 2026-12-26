@@ -90,40 +90,51 @@ impl RuntimeEngine {
     }
 
     pub async fn refresh_provider_health(&self) -> Result<Vec<ProviderHealthRecord>> {
-        let mut out = Vec::new();
+        let mut probed = Vec::with_capacity(self.providers.len());
         for (pid, provider) in &self.providers {
-            let mut fresh = provider.health().await;
-            if let Some(existing) = self.storage.get_provider_health(pid)? {
-                fresh.manually_disabled = existing.manually_disabled;
-                if existing.manually_disabled {
-                    fresh.state = ProviderState::Unavailable;
-                } else if existing.state == ProviderState::RateLimited
-                    && let Some(until) = existing.cooldown_until
-                    && until > Utc::now()
-                {
-                    fresh.state = ProviderState::RateLimited;
-                    fresh.cooldown_until = Some(until);
-                    fresh.last_error = existing.last_error.clone();
-                } else if existing.state == ProviderState::AuthRequired {
-                    fresh.state = ProviderState::AuthRequired;
-                    fresh.authenticated = false;
-                    fresh.last_error = existing.last_error.clone();
-                } else if existing.state == ProviderState::Unavailable
-                    && existing
-                        .last_error
-                        .as_deref()
-                        .is_some_and(|e| !e.is_empty())
-                {
-                    fresh.state = ProviderState::Unavailable;
-                    fresh.last_error = existing.last_error.clone();
-                }
-            }
-            self.storage.upsert_provider_health(&fresh)?;
-            out.push(fresh);
+            probed.push((pid.clone(), provider.health().await));
         }
-        let all_health = self.storage.list_provider_health()?;
-        self.event_hub
-            .publish(StreamPayload::ProviderHealthUpdated(all_health));
+
+        let out = {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            let mut out = Vec::with_capacity(probed.len());
+            for (pid, mut fresh) in probed {
+                if let Some(existing) = self.storage.get_provider_health(&pid)? {
+                    fresh.manually_disabled = existing.manually_disabled;
+                    if existing.manually_disabled {
+                        fresh.state = ProviderState::Unavailable;
+                    } else if existing.state == ProviderState::RateLimited
+                        && let Some(until) = existing.cooldown_until
+                        && until > Utc::now()
+                    {
+                        fresh.state = ProviderState::RateLimited;
+                        fresh.cooldown_until = Some(until);
+                        fresh.last_error = existing.last_error.clone();
+                    } else if existing.state == ProviderState::AuthRequired {
+                        fresh.state = ProviderState::AuthRequired;
+                        fresh.authenticated = false;
+                        fresh.last_error = existing.last_error.clone();
+                    } else if existing.state == ProviderState::Unavailable
+                        && existing
+                            .last_error
+                            .as_deref()
+                            .is_some_and(|e| !e.is_empty())
+                    {
+                        fresh.state = ProviderState::Unavailable;
+                        fresh.last_error = existing.last_error.clone();
+                    }
+                }
+                self.storage.upsert_provider_health(&fresh)?;
+                out.push(fresh);
+            }
+            let all_health = self.storage.list_provider_health()?;
+            self.event_hub
+                .publish(StreamPayload::ProviderHealthUpdated(all_health));
+            out
+        };
         Ok(out)
     }
 
@@ -137,14 +148,24 @@ impl RuntimeEngine {
         fresh.cooldown_until = None;
         fresh.last_error = None;
         fresh.consecutive_failures = 0;
-        self.storage.upsert_provider_health(&fresh)?;
-        let all_health = self.storage.list_provider_health()?;
-        self.event_hub
-            .publish(StreamPayload::ProviderHealthUpdated(all_health));
+        {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            self.storage.upsert_provider_health(&fresh)?;
+            let all_health = self.storage.list_provider_health()?;
+            self.event_hub
+                .publish(StreamPayload::ProviderHealthUpdated(all_health));
+        }
         Ok(fresh)
     }
 
     pub fn set_provider_disabled(&self, pid: &ProviderId, disabled: bool) -> Result<()> {
+        let _guard = self
+            .commit_publish_lock
+            .lock()
+            .expect("commit_publish_lock poisoned");
         let mut record = self
             .storage
             .get_provider_health(pid)?
@@ -500,11 +521,19 @@ impl RuntimeEngine {
     }
 
     pub async fn sync_snapshot(&self) -> Result<SyncSnapshot> {
-        let epoch = self.event_hub.epoch().to_string();
-        let stream_seq = self.event_hub.current_seq();
-        let tasks = self.storage.list_tasks(None)?;
-        let projects = self.storage.list_projects()?;
-        let providers = self.storage.list_provider_health()?;
+        let (epoch, stream_seq, tasks, projects, providers) = {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            (
+                self.event_hub.epoch().to_string(),
+                self.event_hub.current_seq(),
+                self.storage.list_tasks(None)?,
+                self.storage.list_projects()?,
+                self.storage.list_provider_health()?,
+            )
+        };
         let active_sessions = self.list_active_sessions().await;
         let conflicts = self.compute_task_conflicts()?;
         Ok(SyncSnapshot {
@@ -1141,6 +1170,10 @@ impl RuntimeEngine {
         fk: FailureKind,
         err_msg: &str,
     ) -> Result<()> {
+        let _guard = self
+            .commit_publish_lock
+            .lock()
+            .expect("commit_publish_lock poisoned");
         let mut h = self
             .storage
             .get_provider_health(provider)?
@@ -1891,5 +1924,26 @@ mod tests {
         assert_eq!(snap.epoch, sub.hello.epoch);
         assert_eq!(snap.stream_seq, 11);
         assert_eq!(snap.tasks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_health_events_and_sync_snapshot_stay_consistent() {
+        let engine = test_engine_with_mock_provider(ProviderId::ClaudeCode);
+        engine
+            .set_provider_disabled(&ProviderId::ClaudeCode, true)
+            .unwrap();
+        let snap1 = engine.sync_snapshot().await.unwrap();
+        assert_eq!(snap1.stream_seq, 1);
+        assert_eq!(snap1.providers.len(), 1);
+        assert!(snap1.providers[0].manually_disabled);
+
+        let _ = engine
+            .reset_provider_health(&ProviderId::ClaudeCode)
+            .await
+            .unwrap();
+        let snap2 = engine.sync_snapshot().await.unwrap();
+        assert_eq!(snap2.stream_seq, 2);
+        assert!(!snap2.providers[0].manually_disabled);
+        assert_eq!(snap2.providers[0].state, ProviderState::Available);
     }
 }
