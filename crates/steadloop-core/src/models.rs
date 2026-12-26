@@ -341,6 +341,8 @@ pub struct ProjectRecord {
     pub repo_path: PathBuf,
     pub default_branch: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub run_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import {
   ChevronDown,
@@ -7,7 +7,9 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
+  Pencil,
   Pin,
+  Play,
   Plus,
   RefreshCw,
   Terminal,
@@ -16,6 +18,8 @@ import type { RepoNodeData } from "./layout";
 
 export const RepoNode = memo(function RepoNode({ data }: NodeProps) {
   const d = data as RepoNodeData;
+  const [editingRun, setEditingRun] = useState(false);
+  const [runDraft, setRunDraft] = useState(d.project?.run_command ?? "");
   const branch =
     d.summary?.current_branch ?? d.project?.default_branch ?? "unknown";
   const headText = d.summary?.head_short_sha
@@ -226,6 +230,122 @@ export const RepoNode = memo(function RepoNode({ data }: NodeProps) {
           </button>
         </div>
       </div>
+
+      {d.project && (
+        <div
+          style={{
+            borderTop: "1px solid var(--border-subtle)",
+            paddingTop: 7,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            fontSize: 11.5,
+          }}
+        >
+          {editingRun ? (
+            <form
+              className="nodrag"
+              style={{ display: "flex", alignItems: "center", gap: 4, width: "100%" }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                d.onSetProjectRunCommand(d.project!.id, runDraft.trim() || null);
+                setEditingRun(false);
+              }}
+            >
+              <input
+                type="text"
+                autoFocus
+                value={runDraft}
+                onChange={(e) => setRunDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setEditingRun(false);
+                  }
+                }}
+                placeholder="e.g. npm run dev"
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  padding: "3px 7px",
+                  fontSize: 11,
+                  borderRadius: 5,
+                  border: "1px solid var(--border-default)",
+                  background: "var(--bg-input)",
+                  color: "var(--text-primary)",
+                }}
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+              >
+                Save
+              </button>
+            </form>
+          ) : d.project.run_command ? (
+            <>
+              <span
+                className="mono"
+                style={{
+                  color: "var(--text-secondary)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  flex: 1,
+                }}
+                title={`Local run command: ${d.project.run_command}`}
+              >
+                Run: {d.project.run_command}
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <button
+                  className="node-icon-btn nodrag"
+                  title="Edit local run command"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRunDraft(d.project?.run_command ?? "");
+                    setEditingRun(true);
+                  }}
+                >
+                  <Pencil size={10} />
+                </button>
+                <button
+                  className="node-icon-btn nodrag"
+                  title={`Run "${d.project.run_command}" in Terminal`}
+                  style={{ color: "var(--green)" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    d.onRunProjectCommand(d.project!.id);
+                  }}
+                >
+                  <Play size={11} />
+                </button>
+              </div>
+            </>
+          ) : (
+            <button
+              className="nodrag"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRunDraft("");
+                setEditingRun(true);
+              }}
+              style={{
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                fontSize: 11,
+                color: "var(--text-muted)",
+              }}
+            >
+              + Set local run command
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 });

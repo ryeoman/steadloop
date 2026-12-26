@@ -275,6 +275,7 @@ export interface ProjectRecord {
   repo_path: string;
   default_branch: string | null;
   created_at: string;
+  run_command?: string | null;
 }
 
 export interface DaemonStatus {

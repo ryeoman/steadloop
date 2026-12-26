@@ -194,6 +194,40 @@ async fn get_task_conflicts(
 }
 
 #[tauri::command]
+async fn set_project_run_command(
+    state: State<'_, GuiState>,
+    id: String,
+    run_command: Option<String>,
+) -> Result<ProjectRecord, String> {
+    state
+        .client
+        .set_project_run_command(&id, run_command.as_deref())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn run_project_command(
+    state: State<'_, GuiState>,
+    project_id: String,
+) -> Result<(), String> {
+    let projects = state.client.list_projects().await.map_err(err_str)?;
+    let proj = projects
+        .into_iter()
+        .find(|p| p.id.as_str() == project_id)
+        .ok_or_else(|| format!("project {project_id} not found"))?;
+    let cmd = proj
+        .run_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "No local run command configured for this project".to_string())?;
+    let allowed = collect_allowed_paths(&state.client).await?;
+    let safe = canvas::validate_allowlisted_path(&proj.repo_path.to_string_lossy(), &allowed)?;
+    canvas::run_command_in_terminal(&safe, cmd)
+}
+
+#[tauri::command]
 async fn open_in_terminal(state: State<'_, GuiState>, path: String) -> Result<(), String> {
     let allowed = collect_allowed_paths(&state.client).await?;
     let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
@@ -334,6 +368,8 @@ pub fn run() {
             unarchive_task,
             get_repo_summary,
             get_task_conflicts,
+            set_project_run_command,
+            run_project_command,
             open_in_terminal,
             open_in_finder,
             open_in_editor,

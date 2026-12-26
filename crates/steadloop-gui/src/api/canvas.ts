@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { TaskRecord } from "../types/steadloop";
+import type { ProjectRecord, TaskRecord } from "../types/steadloop";
 
 export interface RepoSummary {
   path: string;
@@ -24,6 +24,10 @@ export const canvasApi = {
     invoke<RepoSummary>("get_repo_summary", { path }),
   getTaskConflicts: () =>
     invoke<Record<string, TaskConflictInfo>>("get_task_conflicts"),
+  setProjectRunCommand: (id: string, runCommand: string | null) =>
+    invoke<ProjectRecord>("set_project_run_command", { id, runCommand }),
+  runProjectCommand: (projectId: string) =>
+    invoke<void>("run_project_command", { projectId }),
   openInTerminal: (path: string) =>
     invoke<void>("open_in_terminal", { path }),
   openInFinder: (path: string) => invoke<void>("open_in_finder", { path }),

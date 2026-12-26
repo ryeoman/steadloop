@@ -5,11 +5,16 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
-    response::Response,
+    response::{
+        Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{delete, get, post},
 };
+use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use steadloop_core::{
@@ -113,6 +118,11 @@ pub struct TaskConflictInfo {
     pub overlapping_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRunCommandRequest {
+    pub run_command: Option<String>,
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let protected = Router::new()
         .route("/status", get(handle_status))
@@ -135,6 +145,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/unarchive", post(handle_unarchive_task))
         .route("/tasks/{id}/wait", post(handle_wait_task))
         .route("/sessions/active", get(handle_active_sessions))
+        .route("/events/stream", get(handle_events_stream))
         .route("/updates/check", get(handle_check_updates))
         .route("/executions", get(handle_executions))
         .route(
@@ -142,6 +153,10 @@ pub fn build_router(state: ApiState) -> Router {
             get(handle_list_projects).post(handle_add_project),
         )
         .route("/projects/{id}", delete(handle_remove_project))
+        .route(
+            "/projects/{id}/run-command",
+            post(handle_set_project_run_command),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -584,6 +599,40 @@ async fn handle_remove_project(
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
+async fn handle_set_project_run_command(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetRunCommandRequest>,
+) -> std::result::Result<Json<ProjectRecord>, (StatusCode, String)> {
+    let proj = state
+        .engine
+        .storage
+        .set_project_run_command(&id, req.run_command.as_deref())
+        .map_err(map_err)?;
+    Ok(Json(proj))
+}
+
+async fn handle_events_stream(
+    State(state): State<ApiState>,
+) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
+    let rx = state.engine.subscribe_events();
+    let s = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Ok(data) = serde_json::to_string(&ev) {
+                        let sse_ev = Event::default().event("agent_event").data(data);
+                        return Some((Ok(sse_ev), rx));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(s).keep_alive(KeepAlive::default())
+}
+
 async fn handle_archive_task(
     State(state): State<ApiState>,
     Path(id): Path<String>,
@@ -834,6 +883,20 @@ impl ApiClient {
         self.post_json("/projects", req).await
     }
 
+    pub async fn set_project_run_command(
+        &self,
+        id: &str,
+        run_command: Option<&str>,
+    ) -> Result<ProjectRecord> {
+        self.post_json(
+            &format!("/projects/{id}/run-command"),
+            &SetRunCommandRequest {
+                run_command: run_command.map(str::to_string),
+            },
+        )
+        .await
+    }
+
     pub async fn remove_project(&self, id: &str) -> Result<serde_json::Value> {
         let resp = self
             .http
@@ -1008,5 +1071,27 @@ mod tests {
 
         let conflicts = client.task_conflicts().await.unwrap();
         assert!(conflicts.is_empty());
+
+        let proj = client
+            .add_project(&AddProjectRequest {
+                name: "test-proj".into(),
+                repo_path: PathBuf::from("/tmp/repo"),
+                default_branch: Some("main".into()),
+            })
+            .await
+            .unwrap();
+        let updated_proj = client
+            .set_project_run_command(proj.id.as_str(), Some("cargo run"))
+            .await
+            .unwrap();
+        assert_eq!(updated_proj.run_command.as_deref(), Some("cargo run"));
+
+        let sse_resp = reqwest::Client::new()
+            .get(format!("http://{addr}/events/stream"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
     }
 }

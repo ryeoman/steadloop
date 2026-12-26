@@ -218,6 +218,54 @@ pub fn open_in_editor(path: &Path) -> Result<(), String> {
     Err("No supported code editor (cursor, code, zed) found on PATH".into())
 }
 
+pub fn run_command_in_terminal(path: &Path, command: &str) -> Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Run command is empty".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"on run argv
+  set targetDir to item 1 of argv
+  set runCmd to item 2 of argv
+  tell application "Terminal"
+    activate
+    do script "cd " & quoted form of targetDir & " && " & runCmd
+  end tell
+end run"#;
+        let status = Command::new("osascript")
+            .args(["-e", script, &path.to_string_lossy(), trimmed])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to run command in Terminal".into());
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        for term in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
+            if Command::new(term)
+                .current_dir(path)
+                .args(["-e", "sh", "-lc", trimmed])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err("No supported terminal emulator found on PATH".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

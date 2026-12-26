@@ -172,6 +172,7 @@ impl Storage {
             "depends_on_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        Self::ensure_column(&conn, "projects", "run_command", "TEXT")?;
         Ok(())
     }
 
@@ -941,6 +942,7 @@ impl Storage {
             repo_path: repo_path.to_path_buf(),
             default_branch: default_branch.map(str::to_string),
             created_at: Utc::now(),
+            run_command: None,
         };
         conn.execute(
             "INSERT INTO projects (id, name, repo_path, default_branch, created_at)
@@ -960,7 +962,7 @@ impl Storage {
     pub fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, repo_path, default_branch, created_at FROM projects ORDER BY created_at DESC")
+            .prepare("SELECT id, name, repo_path, default_branch, created_at, run_command FROM projects ORDER BY created_at DESC")
             .map_err(|e| SteadloopError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
@@ -969,12 +971,14 @@ impl Storage {
                 let repo_path: String = row.get(2)?;
                 let default_branch: Option<String> = row.get(3)?;
                 let created_at: String = row.get(4)?;
+                let run_command: Option<String> = row.get(5).unwrap_or(None);
                 Ok(ProjectRecord {
                     id: ProjectId::from_string(id),
                     name,
                     repo_path: PathBuf::from(repo_path),
                     default_branch,
                     created_at: parse_dt(&created_at),
+                    run_command,
                 })
             })
             .map_err(|e| SteadloopError::Storage(e.to_string()))?;
@@ -983,6 +987,48 @@ impl Storage {
             out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    pub fn set_project_run_command(
+        &self,
+        id: &str,
+        run_command: Option<&str>,
+    ) -> Result<ProjectRecord> {
+        let trimmed = run_command
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let conn = self.lock()?;
+        let updated = conn
+            .execute(
+                "UPDATE projects SET run_command = ?1 WHERE id = ?2",
+                params![trimmed, id],
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        if updated == 0 {
+            return Err(SteadloopError::NotFound(format!("project {id}")));
+        }
+        conn.query_row(
+            "SELECT id, name, repo_path, default_branch, created_at, run_command FROM projects WHERE id = ?1",
+            params![id],
+            |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let repo_path: String = row.get(2)?;
+                let default_branch: Option<String> = row.get(3)?;
+                let created_at: String = row.get(4)?;
+                let run_command: Option<String> = row.get(5).unwrap_or(None);
+                Ok(ProjectRecord {
+                    id: ProjectId::from_string(id),
+                    name,
+                    repo_path: PathBuf::from(repo_path),
+                    default_branch,
+                    created_at: parse_dt(&created_at),
+                    run_command,
+                })
+            },
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))
     }
 
     pub fn remove_project(&self, id_or_name: &str) -> Result<bool> {
@@ -1469,5 +1515,24 @@ mod tests {
         let deps = store.list_dependent_tasks(&upstream.id).unwrap();
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].id, downstream.id);
+    }
+
+    #[test]
+    fn project_run_command_can_be_set_and_cleared() {
+        let store = Storage::open_in_memory().unwrap();
+        let proj = store
+            .add_project("steadloop", Path::new("/tmp/steadloop"), Some("main"))
+            .unwrap();
+        assert!(proj.run_command.is_none());
+
+        let updated = store
+            .set_project_run_command(proj.id.as_str(), Some("npm run dev"))
+            .unwrap();
+        assert_eq!(updated.run_command.as_deref(), Some("npm run dev"));
+
+        let cleared = store
+            .set_project_run_command(proj.id.as_str(), Some("   "))
+            .unwrap();
+        assert!(cleared.run_command.is_none());
     }
 }

@@ -24,6 +24,8 @@ export interface RepoNodeData extends Record<string, unknown> {
   onOpenTerminal: (path: string) => void;
   onOpenFinder: (path: string) => void;
   onOpenEditor: (path: string) => void;
+  onRunProjectCommand: (projectId: string) => void;
+  onSetProjectRunCommand: (projectId: string, command: string | null) => void;
 }
 
 export interface TaskNodeData extends Record<string, unknown> {
@@ -126,6 +128,8 @@ export interface ComputeLayoutArgs {
     onOpenTerminal: (path: string) => void;
     onOpenFinder: (path: string) => void;
     onOpenEditor: (path: string) => void;
+    onRunProjectCommand: (projectId: string) => void;
+    onSetProjectRunCommand: (projectId: string, command: string | null) => void;
     onSelectTask: (
       taskId: string,
       tab?: "output" | "diff" | "checkpoints" | "prompt",
@@ -284,6 +288,8 @@ export function computeCanvasLayout(args: ComputeLayoutArgs): {
         onOpenTerminal: handlers.onOpenTerminal,
         onOpenFinder: handlers.onOpenFinder,
         onOpenEditor: handlers.onOpenEditor,
+        onRunProjectCommand: handlers.onRunProjectCommand,
+        onSetProjectRunCommand: handlers.onSetProjectRunCommand,
       } satisfies RepoNodeData,
     });
 

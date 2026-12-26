@@ -523,6 +523,17 @@ export default function App() {
               onOpenEditor={(p) =>
                 canvasApi.openInEditor(p).catch((e) => setErrorBanner(String(e)))
               }
+              onRunProjectCommand={(pid) =>
+                canvasApi
+                  .runProjectCommand(pid)
+                  .catch((e) => setErrorBanner(String(e)))
+              }
+              onSetProjectRunCommand={(pid, cmd) =>
+                canvasApi
+                  .setProjectRunCommand(pid, cmd)
+                  .then(() => refreshAll())
+                  .catch((e) => setErrorBanner(String(e)))
+              }
             />
 
             <InspectorDrawer
