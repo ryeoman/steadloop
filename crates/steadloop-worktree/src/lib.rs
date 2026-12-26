@@ -21,6 +21,16 @@ pub struct WorktreeSnapshot {
     pub diff_excerpt: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeDiff {
+    pub worktree_path: PathBuf,
+    pub branch_name: String,
+    pub status_porcelain: String,
+    pub changed_files: Vec<PathBuf>,
+    pub diff_stat: String,
+    pub full_diff: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct WorktreeManager;
 
@@ -142,6 +152,70 @@ impl WorktreeManager {
         }
         Ok(())
     }
+
+    pub fn full_diff(&self, worktree_path: &Path) -> Result<WorktreeDiff> {
+        if !worktree_path.exists() {
+            return Err(SteadloopError::Worktree(format!(
+                "worktree does not exist: {}",
+                worktree_path.display()
+            )));
+        }
+
+        let branch_name = run_git(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap_or_else(|_| "HEAD".to_string())
+            .trim()
+            .to_string();
+        let status_porcelain = run_git(worktree_path, &["status", "--porcelain"])?;
+        let mut changed_files = Vec::new();
+        let mut untracked_files = Vec::new();
+        for line in status_porcelain.lines() {
+            if line.len() > 3 {
+                let path_part = line[3..].trim();
+                if !path_part.is_empty() {
+                    let pb = PathBuf::from(path_part);
+                    if line.starts_with("?? ") {
+                        untracked_files.push(pb.clone());
+                    }
+                    changed_files.push(pb);
+                }
+            }
+        }
+
+        let diff_stat = run_git(worktree_path, &["diff", "--stat"]).unwrap_or_default();
+        let mut full_diff = run_git(worktree_path, &["diff"]).unwrap_or_default();
+
+        for rel in untracked_files {
+            let full_path = worktree_path.join(&rel);
+            if full_path.is_file()
+                && let Ok(bytes) = std::fs::read(&full_path)
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                if !full_diff.is_empty() && !full_diff.ends_with('\n') {
+                    full_diff.push('\n');
+                }
+                let rel_str = rel.to_string_lossy();
+                full_diff.push_str(&format!(
+                    "diff --git a/{rel_str} b/{rel_str}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_str}\n"
+                ));
+                let lines: Vec<&str> = text.lines().take(200).collect();
+                full_diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+                for l in lines {
+                    full_diff.push('+');
+                    full_diff.push_str(l);
+                    full_diff.push('\n');
+                }
+            }
+        }
+
+        Ok(WorktreeDiff {
+            worktree_path: worktree_path.to_path_buf(),
+            branch_name,
+            status_porcelain,
+            changed_files,
+            diff_stat,
+            full_diff,
+        })
+    }
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -200,5 +274,12 @@ mod tests {
         assert!(snap.changed_files.contains(&PathBuf::from("part1.txt")));
         assert!(snap.changed_files.contains(&PathBuf::from("README.md")));
         assert!(snap.diff_excerpt.contains("edited"));
+
+        let large = "x\n".repeat(3000);
+        std::fs::write(info.worktree_path.join("README.md"), &large).unwrap();
+        let diff = mgr.full_diff(&info.worktree_path).unwrap();
+        assert!(diff.full_diff.len() > 4000);
+        assert!(diff.full_diff.contains("+++ b/part1.txt"));
+        assert!(diff.full_diff.contains("+hello"));
     }
 }

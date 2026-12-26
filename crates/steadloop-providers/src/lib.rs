@@ -33,6 +33,7 @@ pub struct ExecutionRequest {
     pub billing_policy: BillingPolicy,
     pub delegation_depth: u32,
     pub max_delegation_depth: u32,
+    pub log_path: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -118,27 +119,91 @@ async fn run_command_with_cancel(
     mut cmd: Command,
     timeout: Duration,
     mut cancel_rx: watch::Receiver<bool>,
+    log_path: Option<&Path>,
 ) -> Result<(Option<i32>, String, String, bool)> {
+    use std::io::Write;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| SteadloopError::Provider(e.to_string()))?;
 
+    let log_file = if let Some(path) = log_path {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(|f| Arc::new(Mutex::new(f)))
+    } else {
+        None
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let lf_out = log_file.clone();
+    let out_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(pipe) = stdout_pipe {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                buf.push_str(&line);
+                buf.push('\n');
+                if let Some(ref lf) = lf_out
+                    && let Ok(mut guard) = lf.lock()
+                {
+                    let _ = writeln!(guard, "{line}");
+                }
+            }
+        }
+        buf
+    });
+
+    let lf_err = log_file;
+    let err_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(pipe) = stderr_pipe {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                buf.push_str(&line);
+                buf.push('\n');
+                if let Some(ref lf) = lf_err
+                    && let Ok(mut guard) = lf.lock()
+                {
+                    let _ = writeln!(guard, "[stderr] {line}");
+                }
+            }
+        }
+        buf
+    });
+
     tokio::select! {
-        res = tokio::time::timeout(timeout, child.wait_with_output()) => {
+        res = tokio::time::timeout(timeout, child.wait()) => {
             match res {
-                Ok(Ok(out)) => Ok((
-                    out.status.code(),
-                    String::from_utf8_lossy(&out.stdout).to_string(),
-                    String::from_utf8_lossy(&out.stderr).to_string(),
-                    false,
-                )),
+                Ok(Ok(status)) => {
+                    let stdout = out_task.await.unwrap_or_default();
+                    let stderr = err_task.await.unwrap_or_default();
+                    Ok((status.code(), stdout, stderr, false))
+                }
                 Ok(Err(e)) => Err(SteadloopError::Provider(e.to_string())),
-                Err(_) => Ok((None, String::new(), "execution timed out".to_string(), true)),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let stdout = out_task.await.unwrap_or_default();
+                    let _ = err_task.await;
+                    Ok((None, stdout, "execution timed out".to_string(), true))
+                }
             }
         }
         _ = cancel_rx.changed() => {
-            Ok((None, String::new(), "execution cancelled".to_string(), false))
+            let _ = child.kill().await;
+            let stdout = out_task.await.unwrap_or_default();
+            let _ = err_task.await;
+            Ok((None, stdout, "execution cancelled".to_string(), false))
         }
     }
 }
@@ -245,7 +310,7 @@ impl AgentProvider for ClaudeCodeAdapter {
         apply_billing_and_recursion_env(&mut cmd, &req);
 
         let (code, stdout, stderr, timed_out) =
-            run_command_with_cancel(cmd, req.timeout, cancel_rx).await?;
+            run_command_with_cancel(cmd, req.timeout, cancel_rx, req.log_path.as_deref()).await?;
         let _ = std::fs::remove_file(&empty_mcp);
         let duration_ms = started.elapsed().as_millis() as u64;
 
@@ -382,7 +447,7 @@ impl AgentProvider for AntigravityAdapter {
         apply_billing_and_recursion_env(&mut cmd, &req);
 
         let (code, stdout, stderr, timed_out) =
-            run_command_with_cancel(cmd, req.timeout, cancel_rx).await?;
+            run_command_with_cancel(cmd, req.timeout, cancel_rx, req.log_path.as_deref()).await?;
         let duration_ms = started.elapsed().as_millis() as u64;
 
         if timed_out {
@@ -504,7 +569,7 @@ impl AgentProvider for CodexAdapter {
         apply_billing_and_recursion_env(&mut cmd, &req);
 
         let (code, stdout, stderr, timed_out) =
-            run_command_with_cancel(cmd, req.timeout, cancel_rx).await?;
+            run_command_with_cancel(cmd, req.timeout, cancel_rx, req.log_path.as_deref()).await?;
         let duration_ms = started.elapsed().as_millis() as u64;
 
         if timed_out {

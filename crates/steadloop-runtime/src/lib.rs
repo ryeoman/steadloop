@@ -1,5 +1,6 @@
 use chrono::Utc;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use steadloop_core::{
@@ -129,6 +130,7 @@ impl RuntimeEngine {
             false,
             false,
         )?;
+        self.append_task_log(id, "Task approved and marked Completed.");
         self.storage
             .append_audit_log("task_approved", Some(id.as_str()), &updated.title)?;
         Ok(updated)
@@ -152,9 +154,46 @@ impl RuntimeEngine {
             false,
             false,
         )?;
+        self.append_task_log(id, &format!("Changes requested: {}", feedback.trim()));
         self.storage
             .append_audit_log("task_changes_requested", Some(id.as_str()), feedback)?;
         Ok(updated)
+    }
+
+    pub fn task_log_path(&self, task_id: &TaskId) -> PathBuf {
+        self.config
+            .home_dir
+            .join("logs")
+            .join(format!("{}.log", task_id.as_str()))
+    }
+
+    fn append_task_log(&self, task_id: &TaskId, line: &str) {
+        use std::io::Write;
+        let path = self.task_log_path(task_id);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let ts = Utc::now().format("%H:%M:%S");
+            let _ = writeln!(file, "[{ts}] {line}");
+        }
+    }
+
+    pub fn read_task_logs(&self, task_id: &TaskId, offset: usize) -> Result<(String, usize)> {
+        let path = self.task_log_path(task_id);
+        if !path.exists() {
+            return Ok((String::new(), 0));
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| SteadloopError::Storage(format!("failed to read task log: {e}")))?;
+        let total = bytes.len();
+        let start = offset.min(total);
+        let chunk = String::from_utf8_lossy(&bytes[start..]).to_string();
+        Ok((chunk, total))
     }
 
     /// Scans SQLite on daemon startup for orphaned RUNNING/CHECKPOINTING tasks,
@@ -374,6 +413,16 @@ impl RuntimeEngine {
                 false,
             )?;
 
+            self.append_task_log(
+                task_id,
+                &format!(
+                    "Assigned to {} (model: {}) — starting attempt #{}",
+                    decision.provider,
+                    decision.model.as_deref().unwrap_or("default"),
+                    task.attempt_count
+                ),
+            );
+
             let latest_cp = self.storage.latest_checkpoint(task_id)?;
             let prompt = build_prompt(&task, latest_cp.as_ref());
             let exec_id = ExecutionId::new();
@@ -392,6 +441,7 @@ impl RuntimeEngine {
                 billing_policy: self.config.billing.clone(),
                 delegation_depth,
                 max_delegation_depth: self.config.max_delegation_depth,
+                log_path: Some(self.task_log_path(task_id)),
             };
 
             let result = provider.execute(req, cancel_rx).await?;
@@ -413,6 +463,10 @@ impl RuntimeEngine {
             })?;
 
             if result.status == ExecutionStatus::Succeeded {
+                self.append_task_log(
+                    task_id,
+                    &format!("Attempt succeeded ({}). Entering ReviewRequired.", result.model),
+                );
                 return self.storage.transition_task(
                     task_id,
                     TaskState::ReviewRequired,
@@ -701,5 +755,29 @@ mod tests {
             .unwrap();
         assert_eq!(requeued.state, TaskState::Pending);
         assert!(requeued.prompt.contains("Fix missing test"));
+    }
+
+    #[test]
+    fn task_logs_support_incremental_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+        let config = SteadloopConfig::for_home(dir.path());
+        let engine = RuntimeEngine::new(config, storage, Vec::new());
+        let tid = TaskId::new();
+
+        let (empty, off0) = engine.read_task_logs(&tid, 0).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(off0, 0);
+
+        engine.append_task_log(&tid, "line one");
+        let (chunk1, off1) = engine.read_task_logs(&tid, 0).unwrap();
+        assert!(chunk1.contains("line one"));
+        assert!(off1 > 0);
+
+        engine.append_task_log(&tid, "line two");
+        let (chunk2, off2) = engine.read_task_logs(&tid, off1).unwrap();
+        assert!(!chunk2.contains("line one"));
+        assert!(chunk2.contains("line two"));
+        assert!(off2 > off1);
     }
 }
