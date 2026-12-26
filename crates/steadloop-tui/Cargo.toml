@@ -10,3 +10,6 @@ ratatui.workspace = true
 steadloop-api = { path = "../steadloop-api" }
 steadloop-core = { path = "../steadloop-core" }
 tokio.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
