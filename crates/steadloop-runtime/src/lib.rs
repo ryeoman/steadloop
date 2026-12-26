@@ -367,6 +367,12 @@ impl RuntimeEngine {
         reason: Option<&str>,
     ) -> Result<TaskRecord> {
         let task = self.storage.get_task(id)?;
+        if task.state.is_terminal() || task.state == TaskState::ReviewRequired {
+            return Err(SteadloopError::InvalidStateTransition {
+                from: task.state.to_string(),
+                to: TaskState::Handoff.to_string(),
+            });
+        }
         let target_provider = target.map(ProviderId::parse);
         if let Some(ref pid) = target_provider {
             let health_records = self.storage.list_provider_health()?;
@@ -377,6 +383,40 @@ impl RuntimeEngine {
                 Some(pid),
             )?;
         }
+
+        if self.request_preemption(
+            id,
+            PreemptionIntent::HandoffTo {
+                target: target_provider.clone(),
+                reason: reason.map(str::to_string),
+            },
+        ) {
+            return Ok(task);
+        }
+
+        let next_state = match task.state {
+            TaskState::Blocked
+            | TaskState::Checkpointing
+            | TaskState::Assigned
+            | TaskState::Handoff => TaskState::Handoff,
+            TaskState::Pending => TaskState::Pending,
+            TaskState::Planning | TaskState::Running => TaskState::Blocked,
+            TaskState::ReviewRequired
+            | TaskState::Completed
+            | TaskState::Failed
+            | TaskState::Cancelled => unreachable!("rejected above"),
+        };
+
+        let updated = self.transition_and_publish(
+            id,
+            next_state,
+            target_provider.as_ref(),
+            None,
+            reason,
+            false,
+            false,
+        )?;
+        let _ = self.storage.reset_cooldown_retry(id);
 
         self.bypass_max_handoffs
             .lock()
@@ -394,39 +434,7 @@ impl RuntimeEngine {
                 .remove(id);
         }
 
-        if self.request_preemption(
-            id,
-            PreemptionIntent::HandoffTo {
-                target: target_provider.clone(),
-                reason: reason.map(str::to_string),
-            },
-        ) {
-            return Ok(task);
-        }
-
-        let _ = self.storage.reset_cooldown_retry(id);
-        let next_state = match task.state {
-            TaskState::Blocked
-            | TaskState::Checkpointing
-            | TaskState::Assigned
-            | TaskState::Handoff => TaskState::Handoff,
-            TaskState::Pending
-            | TaskState::ReviewRequired
-            | TaskState::Completed
-            | TaskState::Failed
-            | TaskState::Cancelled => TaskState::Pending,
-            TaskState::Planning | TaskState::Running => TaskState::Blocked,
-        };
-
-        self.transition_and_publish(
-            id,
-            next_state,
-            target_provider.as_ref(),
-            None,
-            reason,
-            false,
-            false,
-        )
+        Ok(updated)
     }
 
     pub fn resume_task(&self, id: &TaskId) -> Result<TaskRecord> {
@@ -2566,5 +2574,34 @@ mod tests {
             .handoff_task(&task.id, Some("claude"), Some("manual"))
             .unwrap_err();
         assert!(matches!(err, SteadloopError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn handoff_task_rejects_terminal_state_without_mutating_maps() {
+        let engine = test_engine_with_mock_provider(ProviderId::ClaudeCode);
+        engine.refresh_provider_health().await.unwrap();
+
+        let task = create_review_task(&engine);
+        let completed = engine.approve_task(&task.id).unwrap();
+        assert_eq!(completed.state, TaskState::Completed);
+
+        let err = engine
+            .handoff_task(&task.id, Some("claude"), Some("late handoff"))
+            .unwrap_err();
+        assert!(matches!(err, SteadloopError::InvalidStateTransition { .. }));
+        assert!(
+            !engine
+                .bypass_max_handoffs
+                .lock()
+                .unwrap()
+                .contains(&task.id)
+        );
+        assert!(
+            !engine
+                .pending_overrides
+                .lock()
+                .unwrap()
+                .contains_key(&task.id)
+        );
     }
 }
