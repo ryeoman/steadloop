@@ -124,7 +124,9 @@ async fn run_command_with_cancel(
     use std::io::Write;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| SteadloopError::Provider(e.to_string()))?;
@@ -211,6 +213,7 @@ async fn run_command_with_cancel(
 fn which_exists(bin: &str) -> bool {
     std::process::Command::new("which")
         .arg(bin)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -821,5 +824,23 @@ mod tests {
         assert_eq!(models[0].id, "gemini-4-neon-high");
         assert_eq!(models[0].display_name, "Gemini Neon (High)");
         assert_eq!(models[1].id, "gemini-helium-medium");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_with_cancel_wires_null_stdin() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat && printf 'eof-ok'"]);
+        let (_tx, rx) = watch::channel(false);
+
+        let (code, stdout, stderr, timed_out) =
+            run_command_with_cancel(cmd, Duration::from_secs(5), rx, None)
+                .await
+                .expect("command should run");
+
+        assert!(!timed_out);
+        assert_eq!(code, Some(0));
+        assert_eq!(stdout.trim(), "eof-ok");
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     }
 }

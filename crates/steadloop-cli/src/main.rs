@@ -327,6 +327,7 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
             let err_file = log_file.try_clone()?;
             std::process::Command::new(exe)
                 .args(["daemon", "run"])
+                .stdin(std::process::Stdio::null())
                 .stdout(log_file)
                 .stderr(err_file)
                 .spawn()?;
@@ -713,6 +714,8 @@ fn render_launchd_plist(bin_path: &str, steadloop_home: &std::path::Path) -> Str
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>StandardInPath</key>
+  <string>/dev/null</string>
   <key>StandardOutPath</key>
   <string>{}</string>
   <key>StandardErrorPath</key>
@@ -732,6 +735,7 @@ fn render_systemd_unit(bin_path: &str, _steadloop_home: &std::path::Path) -> Str
          After=network.target\n\n\
          [Service]\n\
          ExecStart={bin_path} daemon run\n\
+         StandardInput=null\n\
          Restart=on-failure\n\
          RestartSec=3\n\n\
          [Install]\n\
@@ -751,12 +755,15 @@ mod tests {
         );
         assert!(plist.contains("dev.steadloop.daemon"));
         assert!(plist.contains("/usr/local/bin/steadloop"));
+        assert!(plist.contains("<key>StandardInPath</key>"));
+        assert!(plist.contains("<string>/dev/null</string>"));
 
         let unit = render_systemd_unit(
             "/usr/local/bin/steadloop",
             std::path::Path::new("/tmp/.steadloop"),
         );
         assert!(unit.contains("ExecStart=/usr/local/bin/steadloop daemon run"));
+        assert!(unit.contains("StandardInput=null"));
         assert!(unit.contains("WantedBy=default.target"));
     }
 }
