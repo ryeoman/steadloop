@@ -1,3 +1,5 @@
+pub mod stream_parsers;
+
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -7,11 +9,18 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use steadloop_core::{
-    AgentResult, AgentRole, BillingPolicy, EffortLevel, ExecutionId, ExecutionStatus, FailureKind,
-    ProviderHealthRecord, ProviderId, ProviderState, Result, SteadloopError, TaskId,
+    AgentEventKind, AgentResult, AgentRole, BillingPolicy, EffortLevel, ExecutionId,
+    ExecutionStatus, FailureKind, OutputStream, ProviderHealthRecord, ProviderId, ProviderState,
+    Result, SteadloopError, TaskId,
 };
+use stream_parsers::{AgyStreamParser, ClaudeStreamParser, CodexStreamParser};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Clone)]
+pub struct ProviderStreamEvent {
+    pub kind: AgentEventKind,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -34,6 +43,7 @@ pub struct ExecutionRequest {
     pub delegation_depth: u32,
     pub max_delegation_depth: u32,
     pub log_path: Option<PathBuf>,
+    pub event_tx: Option<mpsc::UnboundedSender<ProviderStreamEvent>>,
 }
 
 #[async_trait]
@@ -115,12 +125,20 @@ pub fn classify_cli_failure(exit_code: Option<i32>, combined_output: &str) -> Fa
     }
 }
 
-async fn run_command_with_cancel(
+async fn run_command_with_cancel<FOut, FErr>(
     mut cmd: Command,
     timeout: Duration,
     mut cancel_rx: watch::Receiver<bool>,
     log_path: Option<&Path>,
-) -> Result<(Option<i32>, String, String, bool)> {
+    mut on_stdout_line: FOut,
+    mut on_stderr_line: FErr,
+    event_tx: Option<&mpsc::UnboundedSender<ProviderStreamEvent>>,
+    model_name: &str,
+) -> Result<(Option<i32>, String, String, bool)>
+where
+    FOut: FnMut(&str) + Send + 'static,
+    FErr: FnMut(&str) + Send + 'static,
+{
     use std::io::Write;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -130,6 +148,16 @@ async fn run_command_with_cancel(
     let mut child = cmd
         .spawn()
         .map_err(|e| SteadloopError::Provider(e.to_string()))?;
+
+    if let Some(tx) = event_tx {
+        let _ = tx.send(ProviderStreamEvent {
+            kind: AgentEventKind::SessionStarted {
+                model: model_name.to_string(),
+                provider_session_id: None,
+                pid: child.id(),
+            },
+        });
+    }
 
     let log_file = if let Some(path) = log_path {
         if let Some(parent) = path.parent() {
@@ -154,6 +182,7 @@ async fn run_command_with_cancel(
         if let Some(pipe) = stdout_pipe {
             let mut lines = BufReader::new(pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                on_stdout_line(&line);
                 buf.push_str(&line);
                 buf.push('\n');
                 if let Some(ref lf) = lf_out
@@ -172,6 +201,7 @@ async fn run_command_with_cancel(
         if let Some(pipe) = stderr_pipe {
             let mut lines = BufReader::new(pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                on_stderr_line(&line);
                 buf.push_str(&line);
                 buf.push('\n');
                 if let Some(ref lf) = lf_err
@@ -206,6 +236,14 @@ async fn run_command_with_cancel(
             let stdout = out_task.await.unwrap_or_default();
             let _ = err_task.await;
             Ok((None, stdout, "execution cancelled".to_string(), false))
+        }
+    }
+}
+
+fn emit_events(tx: Option<&mpsc::UnboundedSender<ProviderStreamEvent>>, kinds: Vec<AgentEventKind>) {
+    if let Some(sender) = tx {
+        for kind in kinds {
+            let _ = sender.send(ProviderStreamEvent { kind });
         }
     }
 }
@@ -304,6 +342,10 @@ impl AgentProvider for ClaudeCodeAdapter {
         cmd.current_dir(&req.worktree_path)
             .arg("-p")
             .arg(&req.prompt)
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--include-partial-messages")
             .arg("--mcp-config")
             .arg(&empty_mcp)
             .arg("--strict-mcp-config");
@@ -312,23 +354,60 @@ impl AgentProvider for ClaudeCodeAdapter {
         }
         apply_billing_and_recursion_env(&mut cmd, &req);
 
-        let (code, stdout, stderr, timed_out) =
-            run_command_with_cancel(cmd, req.timeout, cancel_rx, req.log_path.as_deref()).await?;
+        let parser = Arc::new(Mutex::new(ClaudeStreamParser::default()));
+        let parser_out = parser.clone();
+        let tx_out = req.event_tx.clone();
+        let tx_err = req.event_tx.clone();
+        let model_name = req.model.clone().unwrap_or_else(|| "default".to_string());
+
+        let (code, stdout, stderr, timed_out) = run_command_with_cancel(
+            cmd,
+            req.timeout,
+            cancel_rx,
+            req.log_path.as_deref(),
+            move |line| {
+                let events = parser_out.lock().unwrap().parse_line(line);
+                emit_events(tx_out.as_ref(), events);
+            },
+            move |line| {
+                if !line.trim().is_empty() {
+                    emit_events(
+                        tx_err.as_ref(),
+                        vec![AgentEventKind::RawLine {
+                            stream: OutputStream::Stderr,
+                            text: line.to_string(),
+                        }],
+                    );
+                }
+            },
+            req.event_tx.as_ref(),
+            &model_name,
+        )
+        .await?;
         let _ = std::fs::remove_file(&empty_mcp);
         let duration_ms = started.elapsed().as_millis() as u64;
+        let parsed = parser.lock().unwrap();
+        let output_text = if parsed.final_text.is_empty() {
+            stdout.clone()
+        } else {
+            parsed.final_text.clone()
+        };
+        let provider_session_id = parsed.session_id.clone();
+        let usage_metadata = parsed.usage.clone();
 
         if timed_out {
             return Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::TimedOut,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(FailureKind::Timeout),
                 error_message: Some(stderr),
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             });
         }
@@ -337,14 +416,15 @@ impl AgentProvider for ClaudeCodeAdapter {
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::Succeeded,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: None,
                 error_message: None,
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             })
         } else {
@@ -353,14 +433,15 @@ impl AgentProvider for ClaudeCodeAdapter {
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::Failed,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(kind),
                 error_message: Some(stderr.trim().to_string()),
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             })
         }
@@ -437,7 +518,7 @@ impl AgentProvider for AntigravityAdapter {
             .arg("-p")
             .arg(&req.prompt)
             .arg("--output-format")
-            .arg("json")
+            .arg("stream-json")
             .arg("--disable-slash-commands")
             .arg("--effort")
             .arg(req.effort.as_str());
@@ -446,22 +527,59 @@ impl AgentProvider for AntigravityAdapter {
         }
         apply_billing_and_recursion_env(&mut cmd, &req);
 
-        let (code, stdout, stderr, timed_out) =
-            run_command_with_cancel(cmd, req.timeout, cancel_rx, req.log_path.as_deref()).await?;
+        let parser = Arc::new(Mutex::new(AgyStreamParser::default()));
+        let parser_out = parser.clone();
+        let tx_out = req.event_tx.clone();
+        let tx_err = req.event_tx.clone();
+        let model_name = req.model.clone().unwrap_or_else(|| "default".to_string());
+
+        let (code, stdout, stderr, timed_out) = run_command_with_cancel(
+            cmd,
+            req.timeout,
+            cancel_rx,
+            req.log_path.as_deref(),
+            move |line| {
+                let events = parser_out.lock().unwrap().parse_line(line);
+                emit_events(tx_out.as_ref(), events);
+            },
+            move |line| {
+                if !line.trim().is_empty() {
+                    emit_events(
+                        tx_err.as_ref(),
+                        vec![AgentEventKind::RawLine {
+                            stream: OutputStream::Stderr,
+                            text: line.to_string(),
+                        }],
+                    );
+                }
+            },
+            req.event_tx.as_ref(),
+            &model_name,
+        )
+        .await?;
         let duration_ms = started.elapsed().as_millis() as u64;
+        let parsed = parser.lock().unwrap();
+        let output_text = if parsed.final_text.is_empty() {
+            stdout.clone()
+        } else {
+            parsed.final_text.clone()
+        };
+        let provider_session_id = parsed.session_id.clone();
+        let usage_metadata = parsed.usage.clone();
 
         if timed_out {
             return Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::TimedOut,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(FailureKind::Timeout),
                 error_message: Some(stderr),
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             });
         }
@@ -470,14 +588,15 @@ impl AgentProvider for AntigravityAdapter {
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::Succeeded,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: None,
                 error_message: None,
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             })
         } else {
@@ -486,14 +605,15 @@ impl AgentProvider for AntigravityAdapter {
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::Failed,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(kind),
                 error_message: Some(stderr.trim().to_string()),
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             })
         }
@@ -565,25 +685,63 @@ impl AgentProvider for CodexAdapter {
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&req.worktree_path)
             .arg("exec")
+            .arg("--json")
             .arg(&req.prompt);
         apply_billing_and_recursion_env(&mut cmd, &req);
 
-        let (code, stdout, stderr, timed_out) =
-            run_command_with_cancel(cmd, req.timeout, cancel_rx, req.log_path.as_deref()).await?;
+        let parser = Arc::new(Mutex::new(CodexStreamParser::default()));
+        let parser_out = parser.clone();
+        let tx_out = req.event_tx.clone();
+        let tx_err = req.event_tx.clone();
+        let model_name = req.model.clone().unwrap_or_else(|| "default".to_string());
+
+        let (code, stdout, stderr, timed_out) = run_command_with_cancel(
+            cmd,
+            req.timeout,
+            cancel_rx,
+            req.log_path.as_deref(),
+            move |line| {
+                let events = parser_out.lock().unwrap().parse_line(line);
+                emit_events(tx_out.as_ref(), events);
+            },
+            move |line| {
+                if !line.trim().is_empty() {
+                    emit_events(
+                        tx_err.as_ref(),
+                        vec![AgentEventKind::RawLine {
+                            stream: OutputStream::Stderr,
+                            text: line.to_string(),
+                        }],
+                    );
+                }
+            },
+            req.event_tx.as_ref(),
+            &model_name,
+        )
+        .await?;
         let duration_ms = started.elapsed().as_millis() as u64;
+        let parsed = parser.lock().unwrap();
+        let output_text = if parsed.final_text.is_empty() {
+            stdout.clone()
+        } else {
+            parsed.final_text.clone()
+        };
+        let provider_session_id = parsed.session_id.clone();
+        let usage_metadata = parsed.usage.clone();
 
         if timed_out {
             return Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::TimedOut,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(FailureKind::Timeout),
                 error_message: Some(stderr),
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             });
         }
@@ -592,14 +750,15 @@ impl AgentProvider for CodexAdapter {
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::Succeeded,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: None,
                 error_message: None,
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             })
         } else {
@@ -608,14 +767,15 @@ impl AgentProvider for CodexAdapter {
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
-                model: req.model.unwrap_or_else(|| "default".to_string()),
+                model: model_name,
                 status: ExecutionStatus::Failed,
-                output: stdout,
+                output: output_text,
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(kind),
                 error_message: Some(stderr.trim().to_string()),
-                usage_metadata: None,
+                usage_metadata,
+                provider_session_id,
                 duration_ms,
             })
         }
@@ -631,6 +791,14 @@ pub enum MockBehavior {
     Fail {
         kind: FailureKind,
         message: String,
+        files_to_write: Vec<(String, String)>,
+    },
+    Scripted {
+        events: Vec<AgentEventKind>,
+        succeed: bool,
+        output: String,
+        error_kind: Option<FailureKind>,
+        error_message: Option<String>,
         files_to_write: Vec<(String, String)>,
     },
 }
@@ -733,16 +901,35 @@ impl AgentProvider for MockProvider {
             out
         };
 
+        let mock_session_id = format!("mock-session-{}", req.execution_id);
+        let model_name = req.model.clone().unwrap_or_else(|| "mock-model".to_string());
+        if let Some(ref tx) = req.event_tx {
+            let _ = tx.send(ProviderStreamEvent {
+                kind: AgentEventKind::SessionStarted {
+                    model: model_name.clone(),
+                    provider_session_id: Some(mock_session_id.clone()),
+                    pid: None,
+                },
+            });
+        }
+
         match behavior {
             MockBehavior::Succeed {
                 output,
                 files_to_write,
             } => {
+                if let Some(ref tx) = req.event_tx {
+                    let _ = tx.send(ProviderStreamEvent {
+                        kind: AgentEventKind::AssistantMessage {
+                            text: output.clone(),
+                        },
+                    });
+                }
                 let changed = write_files(&files_to_write, &req.worktree_path);
                 Ok(AgentResult {
                     execution_id: req.execution_id,
                     provider: self.id.clone(),
-                    model: req.model.unwrap_or_else(|| "mock-model".to_string()),
+                    model: model_name,
                     status: ExecutionStatus::Succeeded,
                     output,
                     changed_files: changed,
@@ -750,6 +937,7 @@ impl AgentProvider for MockProvider {
                     error_kind: None,
                     error_message: None,
                     usage_metadata: None,
+                    provider_session_id: Some(mock_session_id),
                     duration_ms: 10,
                 })
             }
@@ -758,11 +946,19 @@ impl AgentProvider for MockProvider {
                 message,
                 files_to_write,
             } => {
+                if let Some(ref tx) = req.event_tx {
+                    let _ = tx.send(ProviderStreamEvent {
+                        kind: AgentEventKind::RawLine {
+                            stream: OutputStream::Stderr,
+                            text: message.clone(),
+                        },
+                    });
+                }
                 let changed = write_files(&files_to_write, &req.worktree_path);
                 Ok(AgentResult {
                     execution_id: req.execution_id,
                     provider: self.id.clone(),
-                    model: req.model.unwrap_or_else(|| "mock-model".to_string()),
+                    model: model_name,
                     status: ExecutionStatus::Failed,
                     output: String::new(),
                     changed_files: changed,
@@ -770,6 +966,40 @@ impl AgentProvider for MockProvider {
                     error_kind: Some(kind),
                     error_message: Some(message),
                     usage_metadata: None,
+                    provider_session_id: Some(mock_session_id),
+                    duration_ms: 10,
+                })
+            }
+            MockBehavior::Scripted {
+                events,
+                succeed,
+                output,
+                error_kind,
+                error_message,
+                files_to_write,
+            } => {
+                if let Some(ref tx) = req.event_tx {
+                    for kind in events {
+                        let _ = tx.send(ProviderStreamEvent { kind });
+                    }
+                }
+                let changed = write_files(&files_to_write, &req.worktree_path);
+                Ok(AgentResult {
+                    execution_id: req.execution_id,
+                    provider: self.id.clone(),
+                    model: model_name,
+                    status: if succeed {
+                        ExecutionStatus::Succeeded
+                    } else {
+                        ExecutionStatus::Failed
+                    },
+                    output,
+                    changed_files: changed,
+                    test_results: None,
+                    error_kind,
+                    error_message,
+                    usage_metadata: None,
+                    provider_session_id: Some(mock_session_id),
                     duration_ms: 10,
                 })
             }
@@ -833,10 +1063,18 @@ mod tests {
         cmd.args(["-c", "cat && printf 'eof-ok'"]);
         let (_tx, rx) = watch::channel(false);
 
-        let (code, stdout, stderr, timed_out) =
-            run_command_with_cancel(cmd, Duration::from_secs(5), rx, None)
-                .await
-                .expect("command should run");
+        let (code, stdout, stderr, timed_out) = run_command_with_cancel(
+            cmd,
+            Duration::from_secs(5),
+            rx,
+            None,
+            |_| {},
+            |_| {},
+            None,
+            "sh",
+        )
+        .await
+        .expect("command should run");
 
         assert!(!timed_out);
         assert_eq!(code, Some(0));

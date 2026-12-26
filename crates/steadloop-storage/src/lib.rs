@@ -3,9 +3,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use steadloop_core::{
-    Checkpoint, CheckpointId, ExecutionId, ExecutionRecord, ProjectId, ProjectRecord,
-    ProviderHealthRecord, ProviderId, Result, SteadloopError, TaskId, TaskRecord, TaskSpec,
-    TaskState,
+    AgentEvent, AgentEventKind, Checkpoint, CheckpointId, ExecutionId, ExecutionRecord,
+    ExecutionStatus, ProjectId, ProjectRecord, ProviderHealthRecord, ProviderId, Result,
+    SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
 };
 
 #[derive(Clone)]
@@ -88,9 +88,25 @@ impl Storage {
                 output TEXT NOT NULL,
                 changed_files TEXT NOT NULL,
                 duration_ms INTEGER NOT NULL,
+                attempt_number INTEGER NOT NULL DEFAULT 1,
+                provider_session_id TEXT,
+                pid INTEGER,
                 started_at TEXT NOT NULL,
                 finished_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS execution_events (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                execution_id TEXT NOT NULL,
+                attempt_number INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (task_id, seq)
+            );
+            CREATE INDEX IF NOT EXISTS idx_execution_events_exec ON execution_events(execution_id, seq);
 
             CREATE TABLE IF NOT EXISTS checkpoints (
                 id TEXT PRIMARY KEY,
@@ -134,6 +150,44 @@ impl Storage {
             ",
         )
         .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+
+        Self::ensure_column(
+            &conn,
+            "executions",
+            "attempt_number",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        Self::ensure_column(&conn, "executions", "provider_session_id", "TEXT")?;
+        Self::ensure_column(&conn, "executions", "pid", "INTEGER")?;
+        Ok(())
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, col: &str, col_def: &str) -> Result<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn
+            .prepare(&pragma)
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut exists = false;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?
+        {
+            let name: String = row
+                .get(1)
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            if name == col {
+                exists = true;
+                break;
+            }
+        }
+        if !exists {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}");
+            conn.execute(&alter, [])
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -475,11 +529,25 @@ impl Storage {
 
     pub fn save_execution(&self, exec: &ExecutionRecord) -> Result<()> {
         let conn = self.lock()?;
+        let finished_str = exec
+            .finished_at
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default();
         conn.execute(
             "INSERT INTO executions (
                 id, task_id, provider, model, status, failure_kind, output, changed_files,
-                duration_ms, started_at, finished_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                duration_ms, attempt_number, provider_session_id, pid, started_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                failure_kind = excluded.failure_kind,
+                output = excluded.output,
+                changed_files = excluded.changed_files,
+                duration_ms = excluded.duration_ms,
+                attempt_number = excluded.attempt_number,
+                provider_session_id = COALESCE(excluded.provider_session_id, executions.provider_session_id),
+                pid = COALESCE(excluded.pid, executions.pid),
+                finished_at = excluded.finished_at",
             params![
                 exec.id.as_str(),
                 exec.task_id.as_str(),
@@ -491,12 +559,122 @@ impl Storage {
                 exec.output,
                 serde_json::to_string(&exec.changed_files).unwrap(),
                 exec.duration_ms as i64,
+                exec.attempt_number,
+                exec.provider_session_id,
+                exec.pid,
                 exec.started_at.to_rfc3339(),
-                exec.finished_at.to_rfc3339(),
+                finished_str,
             ],
         )
         .map_err(|e| SteadloopError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn mark_running_executions_interrupted(&self, task_id: &TaskId) -> Result<()> {
+        let conn = self.lock()?;
+        let running = serde_json::to_string(&ExecutionStatus::Running).unwrap();
+        let failed = serde_json::to_string(&ExecutionStatus::Failed).unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE executions SET status = ?1, finished_at = ?2 WHERE task_id = ?3 AND status = ?4",
+            params![failed, now, task_id.as_str(), running],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn append_execution_event(
+        &self,
+        task_id: &TaskId,
+        execution_id: &ExecutionId,
+        attempt_number: u32,
+        provider: &ProviderId,
+        kind: &AgentEventKind,
+    ) -> Result<AgentEvent> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let next_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM execution_events WHERE task_id = ?1",
+                params![task_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let now = Utc::now();
+        let payload_json = serde_json::to_string(kind)
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO execution_events (
+                task_id, seq, execution_id, attempt_number, provider, kind, payload_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                task_id.as_str(),
+                next_seq,
+                execution_id.as_str(),
+                attempt_number,
+                serde_json::to_string(provider).unwrap(),
+                kind.kind_name(),
+                payload_json,
+                now.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+
+        Ok(AgentEvent {
+            seq: next_seq.max(1) as u64,
+            task_id: task_id.clone(),
+            execution_id: execution_id.clone(),
+            attempt_number,
+            provider: provider.clone(),
+            timestamp: now,
+            kind: kind.clone(),
+        })
+    }
+
+    pub fn list_execution_events(
+        &self,
+        task_id: &TaskId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<AgentEvent>> {
+        let conn = self.lock()?;
+        let clamped = limit.clamp(1, 1000) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_id, seq, execution_id, attempt_number, provider, payload_json, created_at
+                 FROM execution_events
+                 WHERE task_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![task_id.as_str(), after_seq as i64, clamped],
+                Self::row_to_execution_event,
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn latest_event_seq(&self, task_id: &TaskId) -> Result<u64> {
+        let conn = self.lock()?;
+        let max_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM execution_events WHERE task_id = ?1",
+                params![task_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(max_seq.max(0) as u64)
     }
 
     pub fn list_executions(&self, task_id: Option<&TaskId>) -> Result<Vec<ExecutionRecord>> {
@@ -783,6 +961,9 @@ impl Storage {
         let fk_s: Option<String> = row.get("failure_kind")?;
         let cf_s: String = row.get("changed_files")?;
         let dur: i64 = row.get("duration_ms")?;
+        let attempt_number: u32 = row.get("attempt_number").unwrap_or(1);
+        let provider_session_id: Option<String> = row.get("provider_session_id").unwrap_or(None);
+        let pid: Option<u32> = row.get("pid").unwrap_or(None);
         let started_s: String = row.get("started_at")?;
         let finished_s: String = row.get("finished_at")?;
 
@@ -796,8 +977,40 @@ impl Storage {
             output: row.get("output")?,
             changed_files: serde_json::from_str(&cf_s).unwrap_or_default(),
             duration_ms: dur.max(0) as u64,
+            attempt_number,
+            provider_session_id,
+            pid,
             started_at: parse_dt(&started_s),
-            finished_at: parse_dt(&finished_s),
+            finished_at: if finished_s.is_empty() {
+                None
+            } else {
+                Some(parse_dt(&finished_s))
+            },
+        })
+    }
+
+    fn row_to_execution_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentEvent> {
+        let task_id: String = row.get(0)?;
+        let seq: i64 = row.get(1)?;
+        let execution_id: String = row.get(2)?;
+        let attempt_number: u32 = row.get(3)?;
+        let prov_s: String = row.get(4)?;
+        let payload_json: String = row.get(5)?;
+        let created_s: String = row.get(6)?;
+
+        Ok(AgentEvent {
+            seq: seq.max(0) as u64,
+            task_id: TaskId::from_string(task_id),
+            execution_id: ExecutionId::from_string(execution_id),
+            attempt_number,
+            provider: serde_json::from_str(&prov_s).unwrap(),
+            timestamp: parse_dt(&created_s),
+            kind: serde_json::from_str(&payload_json).unwrap_or_else(|_| {
+                AgentEventKind::RawLine {
+                    stream: steadloop_core::OutputStream::Stdout,
+                    text: payload_json,
+                }
+            }),
         })
     }
 
@@ -950,5 +1163,80 @@ mod tests {
             .unwrap();
         assert!(updated.prompt.contains("--- Review Feedback ---"));
         assert!(updated.prompt.contains("Please add edge-case tests"));
+    }
+
+    #[test]
+    fn execution_upsert_and_event_cursor_pagination() {
+        let store = Storage::open_in_memory().unwrap();
+        let t = store.create_task(&sample_spec(None)).unwrap();
+        let exec_id = ExecutionId::new();
+
+        store
+            .save_execution(&ExecutionRecord {
+                id: exec_id.clone(),
+                task_id: t.id.clone(),
+                provider: ProviderId::ClaudeCode,
+                model: "sonnet".into(),
+                status: ExecutionStatus::Running,
+                failure_kind: None,
+                output: String::new(),
+                changed_files: vec![],
+                duration_ms: 0,
+                attempt_number: 1,
+                provider_session_id: None,
+                pid: Some(4242),
+                started_at: Utc::now(),
+                finished_at: None,
+            })
+            .unwrap();
+
+        let listed = store.list_executions(Some(&t.id)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, ExecutionStatus::Running);
+        assert!(listed[0].finished_at.is_none());
+        assert_eq!(listed[0].pid, Some(4242));
+
+        let e1 = store
+            .append_execution_event(
+                &t.id,
+                &exec_id,
+                1,
+                &ProviderId::ClaudeCode,
+                &AgentEventKind::SessionStarted {
+                    model: "sonnet".into(),
+                    provider_session_id: Some("sess-123".into()),
+                    pid: Some(4242),
+                },
+            )
+            .unwrap();
+        let e2 = store
+            .append_execution_event(
+                &t.id,
+                &exec_id,
+                1,
+                &ProviderId::ClaudeCode,
+                &AgentEventKind::ToolCallStarted {
+                    call_id: Some("c1".into()),
+                    tool_name: "bash".into(),
+                    input_summary: "cargo test".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e2.seq, 2);
+        assert_eq!(store.latest_event_seq(&t.id).unwrap(), 2);
+
+        let page1 = store.list_execution_events(&t.id, 0, 1).unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].seq, 1);
+
+        let page2 = store.list_execution_events(&t.id, 1, 10).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].seq, 2);
+
+        store.mark_running_executions_interrupted(&t.id).unwrap();
+        let after_interrupt = store.list_executions(Some(&t.id)).unwrap();
+        assert_eq!(after_interrupt[0].status, ExecutionStatus::Failed);
+        assert!(after_interrupt[0].finished_at.is_some());
     }
 }

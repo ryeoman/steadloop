@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use steadloop_core::{
-    AgentRole, EffortLevel, ProviderId, ProviderState, RoutingPolicy, SteadloopConfig,
-    SteadloopError, TaskComplexity, TaskSpec, TaskState,
+    AgentEventKind, AgentRole, EffortLevel, ExecutionStatus, FailureKind, ProviderId,
+    ProviderState, RoutingPolicy, SteadloopConfig, SteadloopError, TaskComplexity, TaskSpec,
+    TaskState,
 };
 use steadloop_providers::{AgentProvider, MockBehavior, MockProvider};
 use steadloop_runtime::RuntimeEngine;
@@ -314,4 +315,94 @@ async fn parallel_multi_worktree_execution() {
     for file in ["a.txt", "b.txt", "c.txt"] {
         assert!(!repo.path().join(file).exists());
     }
+}
+
+#[tokio::test]
+async fn session_events_persist_across_failover_and_redact_secrets() {
+    let home = TempDir::new().unwrap();
+    let repo = init_git_repo();
+
+    let claude = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+    let agy = Arc::new(MockProvider::new(ProviderId::Antigravity));
+
+    claude.push_behavior(MockBehavior::Scripted {
+        events: vec![
+            AgentEventKind::ToolCallStarted {
+                call_id: Some("c1".into()),
+                tool_name: "Bash".into(),
+                input_summary: "curl -H 'Authorization: Bearer secret_tok_999'".into(),
+            },
+            AgentEventKind::AssistantDelta {
+                text: "using key sk-ant-api03-verysecret123456".into(),
+                is_thinking: false,
+            },
+        ],
+        succeed: false,
+        output: String::new(),
+        error_kind: Some(FailureKind::RateLimit),
+        error_message: Some("429 rate_limit".into()),
+        files_to_write: vec![],
+    });
+
+    agy.push_behavior(MockBehavior::Scripted {
+        events: vec![
+            AgentEventKind::ToolCallStarted {
+                call_id: Some("a1".into()),
+                tool_name: "read_file".into(),
+                input_summary: "README.md".into(),
+            },
+            AgentEventKind::ToolCallFinished {
+                call_id: Some("a1".into()),
+                tool_name: "read_file".into(),
+                ok: true,
+                output_summary: "read 10 bytes".into(),
+                duration_ms: Some(5),
+            },
+        ],
+        succeed: true,
+        output: "completed on antigravity".into(),
+        error_kind: None,
+        error_message: None,
+        files_to_write: vec![("done.txt".into(), "ok\n".into())],
+    });
+
+    let engine = setup_engine(&home, vec![claude, agy]);
+    engine.refresh_provider_health().await.unwrap();
+
+    let t = engine
+        .submit_task(&make_spec(&repo, RoutingPolicy::PreferClaude, None))
+        .unwrap();
+    let done = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    assert_eq!(done.attempt_count, 2);
+
+    let events = engine.storage.list_execution_events(&t.id, 0, 100).unwrap();
+    assert!(events.len() >= 6, "expected events across both attempts");
+    // Monotonic seq
+    for pair in events.windows(2) {
+        assert!(pair[0].seq < pair[1].seq);
+    }
+
+    // Secret redaction check
+    let serialized = format!("{events:?}");
+    assert!(!serialized.contains("secret_tok_999"));
+    assert!(!serialized.contains("verysecret123456"));
+    assert!(serialized.contains("[REDACTED]"));
+
+    // Handoff marker between attempt 1 (claude) and attempt 2 (antigravity)
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        AgentEventKind::HandoffTriggered { from_provider, .. } if *from_provider == ProviderId::ClaudeCode
+    )));
+    assert!(events.iter().any(|e| e.attempt_number == 2 && e.provider == ProviderId::Antigravity));
+
+    // Executions recorded with provider_session_id and finished_at
+    let execs = engine.storage.list_executions(Some(&t.id)).unwrap();
+    assert_eq!(execs.len(), 2);
+    assert_eq!(execs[0].status, ExecutionStatus::Failed);
+    assert!(execs[0].provider_session_id.is_some());
+    assert!(execs[0].finished_at.is_some());
+    assert_eq!(execs[1].status, ExecutionStatus::Succeeded);
+    assert!(execs[1].provider_session_id.is_some());
+    assert!(execs[1].finished_at.is_some());
 }

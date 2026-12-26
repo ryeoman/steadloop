@@ -41,10 +41,106 @@ export type ProviderState =
   | "UNKNOWN";
 
 export type ExecutionStatus =
+  | "RUNNING"
   | "SUCCEEDED"
   | "FAILED"
   | "CANCELLED"
   | "TIMED_OUT";
+
+export type SessionPhase =
+  | "initializing"
+  | "thinking"
+  | "calling_tool"
+  | "writing"
+  | "waiting"
+  | "checkpointing"
+  | "completed"
+  | "failed";
+
+export interface UsageMetadata {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_usd: number | null;
+  notes: string | null;
+}
+
+export interface LiveSessionSnapshot {
+  task_id: string;
+  execution_id: string;
+  attempt_number: number;
+  provider: string;
+  model: string;
+  provider_session_id: string | null;
+  pid: number | null;
+  phase: SessionPhase;
+  current_activity: string;
+  started_at: string;
+  last_event_at: string;
+  tool_calls_count: number;
+  last_seq: number;
+  usage: UsageMetadata | null;
+}
+
+export type AgentEventKind =
+  | {
+      type: "session_started";
+      model: string;
+      provider_session_id: string | null;
+      pid: number | null;
+    }
+  | { type: "phase_changed"; phase: SessionPhase; summary: string }
+  | { type: "assistant_delta"; text: string; is_thinking: boolean }
+  | { type: "assistant_message"; text: string }
+  | {
+      type: "tool_call_started";
+      call_id: string | null;
+      tool_name: string;
+      input_summary: string;
+    }
+  | {
+      type: "tool_call_finished";
+      call_id: string | null;
+      tool_name: string;
+      ok: boolean;
+      output_summary: string;
+      duration_ms: number | null;
+    }
+  | {
+      type: "usage_updated";
+      input_tokens: number | null;
+      output_tokens: number | null;
+      cost_usd: number | null;
+    }
+  | {
+      type: "handoff_triggered";
+      from_provider: string;
+      reason: string;
+      failure_kind: string | null;
+    }
+  | {
+      type: "session_finished";
+      status: ExecutionStatus;
+      duration_ms: number;
+      error: string | null;
+    }
+  | { type: "raw_line"; stream: "stdout" | "stderr"; text: string };
+
+export interface AgentEvent {
+  seq: number;
+  task_id: string;
+  execution_id: string;
+  attempt_number: number;
+  provider: string;
+  timestamp: string;
+  kind: AgentEventKind;
+}
+
+export interface TaskEventsResponse {
+  events: AgentEvent[];
+  last_seq: number;
+  running: boolean;
+  live_session: LiveSessionSnapshot | null;
+}
 
 export interface TaskSpec {
   title: string;
@@ -125,6 +221,7 @@ export interface TaskDetailResponse {
   task: TaskRecord;
   latest_checkpoint: Checkpoint | null;
   worktree_snapshot: WorktreeSnapshot | null;
+  live_session: LiveSessionSnapshot | null;
 }
 
 export interface TaskLogsResponse {
@@ -155,8 +252,11 @@ export interface ExecutionRecord {
   output: string;
   changed_files: string[];
   duration_ms: number;
+  attempt_number: number;
+  provider_session_id: string | null;
+  pid: number | null;
   started_at: string;
-  finished_at: string;
+  finished_at: string | null;
 }
 
 export interface ProjectRecord {

@@ -188,6 +188,7 @@ pub enum FailureKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ExecutionStatus {
+    Running,
     Succeeded,
     Failed,
     Cancelled,
@@ -236,6 +237,10 @@ pub struct TaskRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+fn default_attempt_number() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionRecord {
     pub id: ExecutionId,
@@ -247,8 +252,14 @@ pub struct ExecutionRecord {
     pub output: String,
     pub changed_files: Vec<PathBuf>,
     pub duration_ms: u64,
+    #[serde(default = "default_attempt_number")]
+    pub attempt_number: u32,
+    #[serde(default)]
+    pub provider_session_id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
     pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,10 +341,12 @@ pub struct TestSummary {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageMetadata {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
     pub notes: Option<String>,
 }
 
@@ -349,7 +362,137 @@ pub struct AgentResult {
     pub error_kind: Option<FailureKind>,
     pub error_message: Option<String>,
     pub usage_metadata: Option<UsageMetadata>,
+    #[serde(default)]
+    pub provider_session_id: Option<String>,
     pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPhase {
+    Initializing,
+    Thinking,
+    CallingTool,
+    Writing,
+    Waiting,
+    Checkpointing,
+    Completed,
+    Failed,
+}
+
+impl fmt::Display for SessionPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = serde_json::to_value(self)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{self:?}").to_lowercase());
+        write!(f, "{s}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEventKind {
+    SessionStarted {
+        model: String,
+        provider_session_id: Option<String>,
+        pid: Option<u32>,
+    },
+    PhaseChanged {
+        phase: SessionPhase,
+        summary: String,
+    },
+    AssistantDelta {
+        text: String,
+        is_thinking: bool,
+    },
+    AssistantMessage {
+        text: String,
+    },
+    ToolCallStarted {
+        call_id: Option<String>,
+        tool_name: String,
+        input_summary: String,
+    },
+    ToolCallFinished {
+        call_id: Option<String>,
+        tool_name: String,
+        ok: bool,
+        output_summary: String,
+        duration_ms: Option<u64>,
+    },
+    UsageUpdated {
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_usd: Option<f64>,
+    },
+    HandoffTriggered {
+        from_provider: ProviderId,
+        reason: String,
+        failure_kind: Option<FailureKind>,
+    },
+    SessionFinished {
+        status: ExecutionStatus,
+        duration_ms: u64,
+        error: Option<String>,
+    },
+    RawLine {
+        stream: OutputStream,
+        text: String,
+    },
+}
+
+impl AgentEventKind {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            AgentEventKind::SessionStarted { .. } => "session_started",
+            AgentEventKind::PhaseChanged { .. } => "phase_changed",
+            AgentEventKind::AssistantDelta { .. } => "assistant_delta",
+            AgentEventKind::AssistantMessage { .. } => "assistant_message",
+            AgentEventKind::ToolCallStarted { .. } => "tool_call_started",
+            AgentEventKind::ToolCallFinished { .. } => "tool_call_finished",
+            AgentEventKind::UsageUpdated { .. } => "usage_updated",
+            AgentEventKind::HandoffTriggered { .. } => "handoff_triggered",
+            AgentEventKind::SessionFinished { .. } => "session_finished",
+            AgentEventKind::RawLine { .. } => "raw_line",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub seq: u64,
+    pub task_id: TaskId,
+    pub execution_id: ExecutionId,
+    pub attempt_number: u32,
+    pub provider: ProviderId,
+    pub timestamp: DateTime<Utc>,
+    pub kind: AgentEventKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSessionSnapshot {
+    pub task_id: TaskId,
+    pub execution_id: ExecutionId,
+    pub attempt_number: u32,
+    pub provider: ProviderId,
+    pub model: String,
+    pub provider_session_id: Option<String>,
+    pub pid: Option<u32>,
+    pub phase: SessionPhase,
+    pub current_activity: String,
+    pub started_at: DateTime<Utc>,
+    pub last_event_at: DateTime<Utc>,
+    pub tool_calls_count: u32,
+    pub last_seq: u64,
+    pub usage: Option<UsageMetadata>,
 }
 
 #[cfg(test)]

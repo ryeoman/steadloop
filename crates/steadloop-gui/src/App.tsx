@@ -7,6 +7,7 @@ import { TaskInspector } from "./components/TaskInspector";
 import { isTaskActive, TaskFilter, TaskList } from "./components/TaskList";
 import type {
   EnsureDaemonResult,
+  LiveSessionSnapshot,
   ProjectRecord,
   ProviderHealthRecord,
   TaskRecord,
@@ -33,6 +34,9 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [providers, setProviders] = useState<ProviderHealthRecord[]>([]);
+  const [activeSessions, setActiveSessions] = useState<
+    Record<string, LiveSessionSnapshot>
+  >({});
 
   const [selectedProjectPath, setSelectedProjectPath] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -58,12 +62,14 @@ export default function App() {
       const status = await api.getDaemonStatus();
       setDaemonOnline(status.healthy);
       setProviders(status.providers);
-      const [projs, taskList] = await Promise.all([
+      const [projs, taskList, sessions] = await Promise.all([
         api.listProjects(),
         api.listTasks(),
+        api.listActiveSessions().catch(() => ({})),
       ]);
       setProjects(projs);
       setTasks(taskList);
+      setActiveSessions(sessions);
       setErrorBanner(null);
     } catch {
       setDaemonOnline(false);
@@ -206,6 +212,7 @@ export default function App() {
           selectedTaskId={selectedTaskId}
           filter={filter}
           searchQuery={searchQuery}
+          activeSessions={activeSessions}
           onSelectTask={setSelectedTaskId}
           onChangeFilter={setFilter}
           onChangeSearch={setSearchQuery}

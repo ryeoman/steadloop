@@ -7,11 +7,13 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use steadloop_core::{
-    Checkpoint, ExecutionRecord, ProjectRecord, ProviderHealthRecord, ProviderId, Result,
-    SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
+    AgentEvent, Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord,
+    ProviderHealthRecord, ProviderId, Result, SteadloopError, TaskId, TaskRecord, TaskSpec,
+    TaskState,
 };
 use steadloop_runtime::RuntimeEngine;
 use steadloop_worktree::{WorktreeDiff, WorktreeSnapshot};
@@ -37,6 +39,8 @@ pub struct TaskDetailResponse {
     pub task: TaskRecord,
     pub latest_checkpoint: Option<Checkpoint>,
     pub worktree_snapshot: Option<WorktreeSnapshot>,
+    #[serde(default)]
+    pub live_session: Option<LiveSessionSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +77,21 @@ pub struct TaskLogsResponse {
     pub running: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TaskEventsQuery {
+    pub after_seq: Option<u64>,
+    pub limit: Option<usize>,
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskEventsResponse {
+    pub events: Vec<AgentEvent>,
+    pub last_seq: u64,
+    pub running: bool,
+    pub live_session: Option<LiveSessionSnapshot>,
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let protected = Router::new()
         .route("/status", get(handle_status))
@@ -84,11 +103,13 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/checkpoints", get(handle_task_checkpoints))
         .route("/tasks/{id}/diff", get(handle_task_diff))
         .route("/tasks/{id}/logs", get(handle_task_logs))
+        .route("/tasks/{id}/events", get(handle_task_events))
         .route("/tasks/{id}/resume", post(handle_resume_task))
         .route("/tasks/{id}/cancel", post(handle_cancel_task))
         .route("/tasks/{id}/approve", post(handle_approve_task))
         .route("/tasks/{id}/request-changes", post(handle_request_changes))
         .route("/tasks/{id}/wait", post(handle_wait_task))
+        .route("/sessions/active", get(handle_active_sessions))
         .route("/executions", get(handle_executions))
         .route(
             "/projects",
@@ -243,10 +264,12 @@ async fn handle_get_task(
         .worktree_path
         .as_ref()
         .and_then(|p| state.engine.worktrees.inspect_worktree(p).ok());
+    let live_session = state.engine.get_live_session(&tid).await;
     Ok(Json(TaskDetailResponse {
         task,
         latest_checkpoint,
         worktree_snapshot,
+        live_session,
     }))
 }
 
@@ -331,6 +354,81 @@ async fn handle_task_logs(
         offset,
         running,
     }))
+}
+
+fn is_task_running(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Pending
+            | TaskState::Planning
+            | TaskState::Assigned
+            | TaskState::Running
+            | TaskState::Checkpointing
+            | TaskState::Handoff
+    )
+}
+
+async fn handle_task_events(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Query(q): Query<TaskEventsQuery>,
+) -> std::result::Result<Json<TaskEventsResponse>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let after_seq = q.after_seq.unwrap_or(0);
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let wait_ms = q.wait_ms.unwrap_or(0).min(5000);
+
+    // Subscribe before querying so no events are missed between query and wait.
+    let mut rx = state.engine.subscribe_events();
+    let task = state.engine.storage.get_task(&tid).map_err(map_err)?;
+    let mut events = state
+        .engine
+        .storage
+        .list_execution_events(&tid, after_seq, limit)
+        .map_err(map_err)?;
+
+    if events.is_empty() && wait_ms > 0 && is_task_running(task.state) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Ok(Ok(ev)) if ev.task_id == tid && ev.seq > after_seq => {
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => break,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        events = state
+            .engine
+            .storage
+            .list_execution_events(&tid, after_seq, limit)
+            .map_err(map_err)?;
+    }
+
+    let latest_task = state.engine.storage.get_task(&tid).map_err(map_err)?;
+    let last_seq = events
+        .last()
+        .map(|e| e.seq)
+        .unwrap_or_else(|| state.engine.storage.latest_event_seq(&tid).unwrap_or(after_seq));
+    let live_session = state.engine.get_live_session(&tid).await;
+
+    Ok(Json(TaskEventsResponse {
+        events,
+        last_seq,
+        running: is_task_running(latest_task.state),
+        live_session,
+    }))
+}
+
+async fn handle_active_sessions(
+    State(state): State<ApiState>,
+) -> std::result::Result<Json<HashMap<String, LiveSessionSnapshot>>, (StatusCode, String)> {
+    Ok(Json(state.engine.list_active_sessions().await))
 }
 
 async fn handle_approve_task(
@@ -497,6 +595,23 @@ impl ApiClient {
             .await
     }
 
+    pub async fn task_events(
+        &self,
+        id: &str,
+        after_seq: u64,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<TaskEventsResponse> {
+        self.get_json(&format!(
+            "/tasks/{id}/events?after_seq={after_seq}&limit={limit}&wait_ms={wait_ms}"
+        ))
+        .await
+    }
+
+    pub async fn active_sessions(&self) -> Result<HashMap<String, LiveSessionSnapshot>> {
+        self.get_json("/sessions/active").await
+    }
+
     pub async fn approve_task(&self, id: &str) -> Result<TaskRecord> {
         self.post_empty(&format!("/tasks/{id}/approve")).await
     }
@@ -648,6 +763,17 @@ mod tests {
 
         let logs = client.task_logs(task.id.as_str(), 0).await.unwrap();
         assert!(logs.running);
+
+        let events_resp = client.task_events(task.id.as_str(), 0, 50, 0).await.unwrap();
+        assert!(events_resp.events.is_empty());
+        assert!(events_resp.running);
+        assert_eq!(events_resp.last_seq, 0);
+
+        let active_sessions = client.active_sessions().await.unwrap();
+        assert!(active_sessions.is_empty());
+
+        let detail = client.get_task(task.id.as_str()).await.unwrap();
+        assert!(detail.live_session.is_none());
 
         // Transition to ReviewRequired and approve
         engine

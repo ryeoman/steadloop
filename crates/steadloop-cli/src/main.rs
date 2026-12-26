@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use steadloop_api::{AddProjectRequest, ApiClient, ApiState, build_router};
 use steadloop_core::{
-    AgentRole, EffortLevel, RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec,
+    AgentEventKind, AgentRole, EffortLevel, ProviderId, RoutingPolicy, SteadloopConfig,
+    TaskComplexity, TaskSpec,
 };
 use steadloop_hosts::{
     AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration, GenericMcpIntegration,
@@ -122,6 +123,11 @@ enum TaskAction {
     List,
     Inspect {
         id: String,
+    },
+    Watch {
+        id: String,
+        #[arg(long)]
+        raw: bool,
     },
     Resume {
         id: String,
@@ -556,6 +562,7 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
         }
         TaskAction::Inspect { id } => {
             let detail = client.get_task(&id).await?;
+            let execs = client.list_executions(Some(&id)).await.unwrap_or_default();
             print_out(&detail, json_out, || {
                 println!("Task {} ({})", detail.task.id, detail.task.state);
                 println!(
@@ -565,7 +572,68 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
                 if let Some(ref wt) = detail.task.worktree_path {
                     println!("  Worktree: {}", wt.display());
                 }
+                if let Some(ref live) = detail.live_session {
+                    println!(
+                        "  Live Session: attempt #{} | phase={} | activity={}",
+                        live.attempt_number, live.phase, live.current_activity
+                    );
+                    if let Some(ref sid) = live.provider_session_id {
+                        println!("  Provider Session ID: {sid}");
+                        if let Some(cmd) = format_resume_cmd(&live.provider, sid) {
+                            println!("  Resume Cmd (active lease — cancel first): {cmd}");
+                        }
+                    }
+                } else if let Some(last_exec) = execs.last()
+                    && let Some(ref sid) = last_exec.provider_session_id
+                {
+                    println!("  Last Provider Session ID: {sid}");
+                    if let Some(cmd) = format_resume_cmd(&last_exec.provider, sid) {
+                        println!("  Resume Cmd: {cmd}");
+                    }
+                }
             });
+        }
+        TaskAction::Watch { id, raw } => {
+            let mut cursor: u64 = 0;
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        break;
+                    }
+                    res = client.task_events(&id, cursor, 200, 2000) => {
+                        let resp = res?;
+                        for ev in &resp.events {
+                            cursor = cursor.max(ev.seq);
+                            if json_out {
+                                println!("{}", serde_json::to_string(ev).unwrap_or_default());
+                            } else if raw {
+                                if let AgentEventKind::RawLine { stream, text } = &ev.kind {
+                                    println!("[{:?}] {text}", stream);
+                                } else {
+                                    println!(
+                                        "[#{} {} {}] {}",
+                                        ev.attempt_number,
+                                        ev.provider,
+                                        ev.timestamp.format("%H:%M:%S"),
+                                        format_event_human(&ev.kind)
+                                    );
+                                }
+                            } else if !matches!(ev.kind, AgentEventKind::RawLine { .. }) {
+                                println!(
+                                    "[#{} {} {}] {}",
+                                    ev.attempt_number,
+                                    ev.provider,
+                                    ev.timestamp.format("%H:%M:%S"),
+                                    format_event_human(&ev.kind)
+                                );
+                            }
+                        }
+                        if !resp.running && resp.events.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         TaskAction::Resume { id } => {
             let task = client.resume_task(&id).await?;
@@ -741,6 +809,85 @@ fn render_systemd_unit(bin_path: &str, _steadloop_home: &std::path::Path) -> Str
          [Install]\n\
          WantedBy=default.target\n"
     )
+}
+
+fn format_resume_cmd(provider: &ProviderId, session_id: &str) -> Option<String> {
+    match provider {
+        ProviderId::ClaudeCode => Some(format!("claude --resume {session_id}")),
+        ProviderId::Antigravity => Some(format!("agy --resume {session_id}")),
+        ProviderId::Codex => Some(format!("codex exec resume {session_id}")),
+        ProviderId::Custom(_) => None,
+    }
+}
+
+fn format_event_human(kind: &AgentEventKind) -> String {
+    match kind {
+        AgentEventKind::SessionStarted {
+            model,
+            provider_session_id,
+            ..
+        } => match provider_session_id {
+            Some(sid) => format!("Session started (model: {model}, session: {sid})"),
+            None => format!("Session started (model: {model})"),
+        },
+        AgentEventKind::PhaseChanged { phase, summary } => {
+            format!("Phase [{phase}]: {summary}")
+        }
+        AgentEventKind::AssistantDelta { text, is_thinking } => {
+            if *is_thinking {
+                format!("[thinking] {}", text.trim())
+            } else {
+                text.trim_end().to_string()
+            }
+        }
+        AgentEventKind::AssistantMessage { text } => text.trim_end().to_string(),
+        AgentEventKind::ToolCallStarted {
+            tool_name,
+            input_summary,
+            ..
+        } => {
+            if input_summary.is_empty() {
+                format!("-> Tool {tool_name}")
+            } else {
+                format!("-> Tool {tool_name}: {input_summary}")
+            }
+        }
+        AgentEventKind::ToolCallFinished {
+            tool_name,
+            ok,
+            output_summary,
+            ..
+        } => {
+            let status = if *ok { "ok" } else { "err" };
+            if output_summary.is_empty() {
+                format!("<- Tool {tool_name} ({status})")
+            } else {
+                format!("<- Tool {tool_name} ({status}): {output_summary}")
+            }
+        }
+        AgentEventKind::UsageUpdated {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        } => format!(
+            "Usage: in={:?} out={:?} cost={:?}",
+            input_tokens, output_tokens, cost_usd
+        ),
+        AgentEventKind::HandoffTriggered {
+            from_provider,
+            reason,
+            ..
+        } => format!("=== HANDOFF from {from_provider}: {reason} ==="),
+        AgentEventKind::SessionFinished {
+            status,
+            duration_ms,
+            error,
+        } => match error {
+            Some(e) => format!("Session {:?} ({}ms): {e}", status, duration_ms),
+            None => format!("Session {:?} ({}ms)", status, duration_ms),
+        },
+        AgentEventKind::RawLine { stream, text } => format!("[{:?}] {text}", stream),
+    }
 }
 
 #[cfg(test)]

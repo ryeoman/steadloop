@@ -4,15 +4,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use steadloop_core::{
-    Checkpoint, CheckpointId, ExecutionId, ExecutionRecord, ExecutionStatus, FailureKind,
-    ProviderHealthRecord, ProviderId, ProviderState, Result, SteadloopConfig, SteadloopError,
-    TaskId, TaskRecord, TaskSpec, TaskState,
+    AgentEvent, AgentEventKind, Checkpoint, CheckpointId, ExecutionId, ExecutionRecord,
+    ExecutionStatus, FailureKind, LiveSessionSnapshot, ProviderHealthRecord, ProviderId,
+    ProviderState, Result, SessionPhase, SteadloopConfig, SteadloopError, TaskId, TaskRecord,
+    TaskSpec, TaskState, UsageMetadata, redact_secrets, truncate_utf8,
 };
-use steadloop_providers::{AgentProvider, ExecutionRequest};
+use steadloop_providers::{AgentProvider, ExecutionRequest, ProviderStreamEvent};
 use steadloop_router::TaskRouter;
 use steadloop_storage::Storage;
 use steadloop_worktree::WorktreeManager;
-use tokio::sync::watch;
+use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 pub struct RuntimeEngine {
     pub config: SteadloopConfig,
@@ -22,6 +23,8 @@ pub struct RuntimeEngine {
     providers: HashMap<ProviderId, Arc<dyn AgentProvider>>,
     worker_id: String,
     worktree_lock: tokio::sync::Mutex<()>,
+    live_sessions: Arc<RwLock<HashMap<TaskId, LiveSessionSnapshot>>>,
+    event_bus: broadcast::Sender<AgentEvent>,
 }
 
 impl RuntimeEngine {
@@ -35,6 +38,7 @@ impl RuntimeEngine {
             map.insert(p.id(), p);
         }
         let router = TaskRouter::with_models(config.models.clone());
+        let (event_bus, _) = broadcast::channel(512);
         Self {
             config,
             storage,
@@ -43,7 +47,26 @@ impl RuntimeEngine {
             providers: map,
             worker_id: format!("steadloopd-{}", std::process::id()),
             worktree_lock: tokio::sync::Mutex::new(()),
+            live_sessions: Arc::new(RwLock::new(HashMap::new())),
+            event_bus,
         }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
+        self.event_bus.subscribe()
+    }
+
+    pub async fn get_live_session(&self, task_id: &TaskId) -> Option<LiveSessionSnapshot> {
+        self.live_sessions.read().await.get(task_id).cloned()
+    }
+
+    pub async fn list_active_sessions(&self) -> HashMap<String, LiveSessionSnapshot> {
+        self.live_sessions
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.clone()))
+            .collect()
     }
 
     pub async fn refresh_provider_health(&self) -> Result<Vec<ProviderHealthRecord>> {
@@ -198,6 +221,20 @@ impl RuntimeEngine {
 
         for task in orphans {
             self.storage.clear_lease_force(&task.id)?;
+            self.storage.mark_running_executions_interrupted(&task.id)?;
+            if let Some(prov) = task.assigned_provider.clone() {
+                let _ = self.storage.append_execution_event(
+                    &task.id,
+                    &ExecutionId::new(),
+                    task.attempt_count,
+                    &prov,
+                    &AgentEventKind::SessionFinished {
+                        status: ExecutionStatus::Failed,
+                        duration_ms: 0,
+                        error: Some("daemon restarted while task was in flight".into()),
+                    },
+                );
+            }
             if let Some(ref wt_path) = task.worktree_path
                 && wt_path.exists()
             {
@@ -422,6 +459,63 @@ impl RuntimeEngine {
             let exec_id = ExecutionId::new();
             let started_at = Utc::now();
             let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let model_label = decision
+                .model
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+
+            // Create in-flight execution record & live session snapshot
+            self.storage.save_execution(&ExecutionRecord {
+                id: exec_id.clone(),
+                task_id: task.id.clone(),
+                provider: decision.provider.clone(),
+                model: model_label.clone(),
+                status: ExecutionStatus::Running,
+                failure_kind: None,
+                output: String::new(),
+                changed_files: vec![],
+                duration_ms: 0,
+                attempt_number: task.attempt_count,
+                provider_session_id: None,
+                pid: None,
+                started_at,
+                finished_at: None,
+            })?;
+
+            {
+                let mut sessions = self.live_sessions.write().await;
+                sessions.insert(
+                    task.id.clone(),
+                    LiveSessionSnapshot {
+                        task_id: task.id.clone(),
+                        execution_id: exec_id.clone(),
+                        attempt_number: task.attempt_count,
+                        provider: decision.provider.clone(),
+                        model: model_label.clone(),
+                        provider_session_id: None,
+                        pid: None,
+                        phase: SessionPhase::Initializing,
+                        current_activity: format!("Starting {} ({})", decision.provider, model_label),
+                        started_at,
+                        last_event_at: started_at,
+                        tool_calls_count: 0,
+                        last_seq: self.storage.latest_event_seq(task_id).unwrap_or(0),
+                        usage: None,
+                    },
+                );
+            }
+
+            let (event_tx, event_rx) = mpsc::unbounded_channel::<ProviderStreamEvent>();
+            let consumer_handle = spawn_event_consumer(
+                self.storage.clone(),
+                self.live_sessions.clone(),
+                self.event_bus.clone(),
+                task.id.clone(),
+                exec_id.clone(),
+                task.attempt_count,
+                decision.provider.clone(),
+                event_rx,
+            );
 
             let req = ExecutionRequest {
                 task_id: task.id.clone(),
@@ -436,14 +530,16 @@ impl RuntimeEngine {
                 delegation_depth,
                 max_delegation_depth: self.config.max_delegation_depth,
                 log_path: Some(self.task_log_path(task_id)),
+                event_tx: Some(event_tx),
             };
 
             let result = provider.execute(req, cancel_rx).await?;
+            let _ = consumer_handle.await;
             let finished_at = Utc::now();
             let snap = self.worktrees.inspect_worktree(&wt_info.worktree_path)?;
 
             self.storage.save_execution(&ExecutionRecord {
-                id: exec_id,
+                id: exec_id.clone(),
                 task_id: task.id.clone(),
                 provider: decision.provider.clone(),
                 model: result.model.clone(),
@@ -452,9 +548,30 @@ impl RuntimeEngine {
                 output: result.output.clone(),
                 changed_files: snap.changed_files.clone(),
                 duration_ms: result.duration_ms,
+                attempt_number: task.attempt_count,
+                provider_session_id: result.provider_session_id.clone(),
+                pid: None,
                 started_at,
-                finished_at,
+                finished_at: Some(finished_at),
             })?;
+
+            let _ = record_and_broadcast_event(
+                &self.storage,
+                &self.live_sessions,
+                &self.event_bus,
+                task_id,
+                &exec_id,
+                task.attempt_count,
+                &decision.provider,
+                AgentEventKind::SessionFinished {
+                    status: result.status,
+                    duration_ms: result.duration_ms,
+                    error: result.error_message.clone(),
+                },
+            )
+            .await;
+
+            self.live_sessions.write().await.remove(task_id);
 
             if result.status == ExecutionStatus::Succeeded {
                 self.append_task_log(
@@ -575,6 +692,22 @@ impl RuntimeEngine {
                 false,
                 true,
             )?;
+
+            let _ = record_and_broadcast_event(
+                &self.storage,
+                &self.live_sessions,
+                &self.event_bus,
+                task_id,
+                &exec_id,
+                task.attempt_count,
+                &decision.provider,
+                AgentEventKind::HandoffTriggered {
+                    from_provider: decision.provider.clone(),
+                    reason: err_msg.clone(),
+                    failure_kind: Some(fk),
+                },
+            )
+            .await;
         }
     }
 
@@ -618,6 +751,325 @@ impl RuntimeEngine {
 
         self.storage.upsert_provider_health(&h)
     }
+}
+
+const MAX_EVENT_FIELD_BYTES: usize = 16_384;
+
+fn clean_field(s: &str) -> String {
+    truncate_utf8(&redact_secrets(s), MAX_EVENT_FIELD_BYTES)
+}
+
+fn sanitize_event_kind(kind: AgentEventKind) -> AgentEventKind {
+    match kind {
+        AgentEventKind::SessionStarted {
+            model,
+            provider_session_id,
+            pid,
+        } => AgentEventKind::SessionStarted {
+            model: clean_field(&model),
+            provider_session_id: provider_session_id.map(|s| clean_field(&s)),
+            pid,
+        },
+        AgentEventKind::PhaseChanged { phase, summary } => AgentEventKind::PhaseChanged {
+            phase,
+            summary: clean_field(&summary),
+        },
+        AgentEventKind::AssistantDelta { text, is_thinking } => AgentEventKind::AssistantDelta {
+            text: clean_field(&text),
+            is_thinking,
+        },
+        AgentEventKind::AssistantMessage { text } => AgentEventKind::AssistantMessage {
+            text: clean_field(&text),
+        },
+        AgentEventKind::ToolCallStarted {
+            call_id,
+            tool_name,
+            input_summary,
+        } => AgentEventKind::ToolCallStarted {
+            call_id,
+            tool_name: clean_field(&tool_name),
+            input_summary: clean_field(&input_summary),
+        },
+        AgentEventKind::ToolCallFinished {
+            call_id,
+            tool_name,
+            ok,
+            output_summary,
+            duration_ms,
+        } => AgentEventKind::ToolCallFinished {
+            call_id,
+            tool_name: clean_field(&tool_name),
+            ok,
+            output_summary: clean_field(&output_summary),
+            duration_ms,
+        },
+        AgentEventKind::UsageUpdated {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        } => AgentEventKind::UsageUpdated {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        },
+        AgentEventKind::HandoffTriggered {
+            from_provider,
+            reason,
+            failure_kind,
+        } => AgentEventKind::HandoffTriggered {
+            from_provider,
+            reason: clean_field(&reason),
+            failure_kind,
+        },
+        AgentEventKind::SessionFinished {
+            status,
+            duration_ms,
+            error,
+        } => AgentEventKind::SessionFinished {
+            status,
+            duration_ms,
+            error: error.map(|e| clean_field(&e)),
+        },
+        AgentEventKind::RawLine { stream, text } => AgentEventKind::RawLine {
+            stream,
+            text: clean_field(&text),
+        },
+    }
+}
+
+fn apply_event_to_snapshot(snap: &mut LiveSessionSnapshot, event: &AgentEvent) {
+    snap.last_event_at = event.timestamp;
+    snap.last_seq = event.seq;
+    match &event.kind {
+        AgentEventKind::SessionStarted {
+            model,
+            provider_session_id,
+            pid,
+        } => {
+            if !model.is_empty() {
+                snap.model = model.clone();
+            }
+            if provider_session_id.is_some() {
+                snap.provider_session_id = provider_session_id.clone();
+            }
+            if pid.is_some() {
+                snap.pid = *pid;
+            }
+            snap.phase = SessionPhase::Thinking;
+            snap.current_activity = format!("Session active ({})", snap.model);
+        }
+        AgentEventKind::PhaseChanged { phase, summary } => {
+            snap.phase = *phase;
+            snap.current_activity = truncate_utf8(summary, 120);
+        }
+        AgentEventKind::AssistantDelta { text, is_thinking } => {
+            if *is_thinking {
+                snap.phase = SessionPhase::Thinking;
+                snap.current_activity = "Thinking…".to_string();
+            } else {
+                snap.phase = SessionPhase::Writing;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    snap.current_activity = truncate_utf8(trimmed, 120);
+                }
+            }
+        }
+        AgentEventKind::AssistantMessage { text } => {
+            snap.phase = SessionPhase::Writing;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                snap.current_activity = truncate_utf8(trimmed, 120);
+            }
+        }
+        AgentEventKind::ToolCallStarted {
+            tool_name,
+            input_summary,
+            ..
+        } => {
+            snap.phase = SessionPhase::CallingTool;
+            snap.tool_calls_count += 1;
+            let detail = if input_summary.is_empty() {
+                tool_name.clone()
+            } else {
+                format!("{tool_name}: {input_summary}")
+            };
+            snap.current_activity = truncate_utf8(&detail, 120);
+        }
+        AgentEventKind::ToolCallFinished { tool_name, ok, .. } => {
+            snap.phase = SessionPhase::Thinking;
+            snap.current_activity = if *ok {
+                format!("Finished {tool_name}")
+            } else {
+                format!("{tool_name} failed")
+            };
+        }
+        AgentEventKind::UsageUpdated {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        } => {
+            snap.usage = Some(UsageMetadata {
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+                cost_usd: *cost_usd,
+                notes: None,
+            });
+        }
+        AgentEventKind::HandoffTriggered { from_provider, .. } => {
+            snap.phase = SessionPhase::Checkpointing;
+            snap.current_activity = format!("Handing off from {from_provider}");
+        }
+        AgentEventKind::SessionFinished { status, .. } => {
+            snap.phase = if *status == ExecutionStatus::Succeeded {
+                SessionPhase::Completed
+            } else {
+                SessionPhase::Failed
+            };
+            snap.current_activity = format!("Session {:?}", status);
+        }
+        AgentEventKind::RawLine { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_and_broadcast_event(
+    storage: &Storage,
+    live_sessions: &Arc<RwLock<HashMap<TaskId, LiveSessionSnapshot>>>,
+    event_bus: &broadcast::Sender<AgentEvent>,
+    task_id: &TaskId,
+    execution_id: &ExecutionId,
+    attempt_number: u32,
+    provider: &ProviderId,
+    kind: AgentEventKind,
+) -> Result<AgentEvent> {
+    let sanitized = sanitize_event_kind(kind);
+    let event = storage.append_execution_event(
+        task_id,
+        execution_id,
+        attempt_number,
+        provider,
+        &sanitized,
+    )?;
+    if let Some(snap) = live_sessions.write().await.get_mut(task_id) {
+        apply_event_to_snapshot(snap, &event);
+    }
+    let _ = event_bus.send(event.clone());
+    Ok(event)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_event_consumer(
+    storage: Storage,
+    live_sessions: Arc<RwLock<HashMap<TaskId, LiveSessionSnapshot>>>,
+    event_bus: broadcast::Sender<AgentEvent>,
+    task_id: TaskId,
+    execution_id: ExecutionId,
+    attempt_number: u32,
+    provider: ProviderId,
+    mut rx: mpsc::UnboundedReceiver<ProviderStreamEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut pending_delta: Option<(bool, String)> = None;
+        let flush_interval = Duration::from_millis(200);
+
+        loop {
+            let next_ev = if pending_delta.is_some() {
+                match tokio::time::timeout(flush_interval, rx.recv()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        if let Some((is_thinking, text)) = pending_delta.take() {
+                            let _ = record_and_broadcast_event(
+                                &storage,
+                                &live_sessions,
+                                &event_bus,
+                                &task_id,
+                                &execution_id,
+                                attempt_number,
+                                &provider,
+                                AgentEventKind::AssistantDelta { text, is_thinking },
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                rx.recv().await
+            };
+
+            let Some(ev) = next_ev else {
+                if let Some((is_thinking, text)) = pending_delta.take() {
+                    let _ = record_and_broadcast_event(
+                        &storage,
+                        &live_sessions,
+                        &event_bus,
+                        &task_id,
+                        &execution_id,
+                        attempt_number,
+                        &provider,
+                        AgentEventKind::AssistantDelta { text, is_thinking },
+                    )
+                    .await;
+                }
+                break;
+            };
+
+            match ev.kind {
+                AgentEventKind::AssistantDelta { text, is_thinking } => {
+                    if let Some((cur_thinking, ref mut buf)) = pending_delta {
+                        if cur_thinking == is_thinking && buf.len() + text.len() < 4096 {
+                            buf.push_str(&text);
+                            continue;
+                        }
+                        let flushed_text = std::mem::take(buf);
+                        pending_delta = Some((is_thinking, text));
+                        let _ = record_and_broadcast_event(
+                            &storage,
+                            &live_sessions,
+                            &event_bus,
+                            &task_id,
+                            &execution_id,
+                            attempt_number,
+                            &provider,
+                            AgentEventKind::AssistantDelta {
+                                text: flushed_text,
+                                is_thinking: cur_thinking,
+                            },
+                        )
+                        .await;
+                    } else {
+                        pending_delta = Some((is_thinking, text));
+                    }
+                }
+                other => {
+                    if let Some((is_thinking, text)) = pending_delta.take() {
+                        let _ = record_and_broadcast_event(
+                            &storage,
+                            &live_sessions,
+                            &event_bus,
+                            &task_id,
+                            &execution_id,
+                            attempt_number,
+                            &provider,
+                            AgentEventKind::AssistantDelta { text, is_thinking },
+                        )
+                        .await;
+                    }
+                    let _ = record_and_broadcast_event(
+                        &storage,
+                        &live_sessions,
+                        &event_bus,
+                        &task_id,
+                        &execution_id,
+                        attempt_number,
+                        &provider,
+                        other,
+                    )
+                    .await;
+                }
+            }
+        }
+    })
 }
 
 fn build_prompt(task: &TaskRecord, checkpoint: Option<&Checkpoint>) -> String {

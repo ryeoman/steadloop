@@ -3,12 +3,15 @@ mod git;
 
 use daemon::EnsureDaemonResult;
 use git::GitDirInfo;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use steadloop_api::{
-    AddProjectRequest, ApiClient, DaemonStatus, TaskDetailResponse, TaskLogsResponse,
+    AddProjectRequest, ApiClient, DaemonStatus, TaskDetailResponse, TaskEventsResponse,
+    TaskLogsResponse,
 };
 use steadloop_core::{
-    Checkpoint, ExecutionRecord, ProjectRecord, ProviderHealthRecord, TaskRecord, TaskSpec,
+    Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord,
+    TaskRecord, TaskSpec,
 };
 use steadloop_worktree::WorktreeDiff;
 use tauri::State;
@@ -111,6 +114,28 @@ async fn get_task_logs(
 }
 
 #[tauri::command]
+async fn get_task_events(
+    state: State<'_, GuiState>,
+    id: String,
+    after_seq: u64,
+    limit: usize,
+    wait_ms: u64,
+) -> Result<TaskEventsResponse, String> {
+    state
+        .client
+        .task_events(&id, after_seq, limit, wait_ms)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn list_active_sessions(
+    state: State<'_, GuiState>,
+) -> Result<HashMap<String, LiveSessionSnapshot>, String> {
+    state.client.active_sessions().await.map_err(err_str)
+}
+
+#[tauri::command]
 async fn submit_task(state: State<'_, GuiState>, spec: TaskSpec) -> Result<TaskRecord, String> {
     state.client.submit_task(&spec).await.map_err(err_str)
 }
@@ -190,6 +215,8 @@ pub fn run() {
             get_task_checkpoints,
             get_task_diff,
             get_task_logs,
+            get_task_events,
+            list_active_sessions,
             submit_task,
             resume_task,
             cancel_task,

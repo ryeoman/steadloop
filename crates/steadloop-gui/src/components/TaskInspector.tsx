@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -15,11 +15,15 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type {
+  AgentEvent,
   Checkpoint,
+  ExecutionRecord,
+  LiveSessionSnapshot,
   TaskDetailResponse,
   TaskRecord,
   WorktreeDiff,
 } from "../types/steadloop";
+import { SessionTimeline } from "./SessionTimeline";
 import {
   formatStateLabel,
   isTaskActive,
@@ -95,19 +99,24 @@ export function TaskInspector({
   const [diff, setDiff] = useState<WorktreeDiff | null>(null);
   const [logs, setLogs] = useState<string>("");
   const [logOffset, setLogOffset] = useState<number>(0);
+  const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [liveSession, setLiveSession] = useState<LiveSessionSnapshot | null>(null);
+  const [executions, setExecutions] = useState<ExecutionRecord[]>([]);
   const [copiedDiff, setCopiedDiff] = useState(false);
 
   const [requestingChanges, setRequestingChanges] = useState(false);
   const [feedbackText, setFeedbackText] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
 
-  const logEndRef = useRef<HTMLDivElement | null>(null);
   const activeTaskId = task?.id ?? null;
 
   // Reset per-task state when switching tasks
   useEffect(() => {
     setLogs("");
     setLogOffset(0);
+    setEvents([]);
+    setLiveSession(null);
+    setExecutions([]);
     setDiff(null);
     setCheckpoints([]);
     setDetail(null);
@@ -115,22 +124,27 @@ export function TaskInspector({
     setFeedbackText("");
   }, [activeTaskId]);
 
-  // Fetch detail, checkpoints, diff
+  // Fetch detail, checkpoints, diff, executions
   useEffect(() => {
     if (!activeTaskId) return;
     let cancelled = false;
 
     const load = async () => {
       try {
-        const [d, cps, df] = await Promise.all([
+        const [d, cps, df, execs] = await Promise.all([
           api.getTaskDetail(activeTaskId),
           api.getTaskCheckpoints(activeTaskId),
           api.getTaskDiff(activeTaskId),
+          api.listExecutions(activeTaskId),
         ]);
         if (!cancelled) {
           setDetail(d);
           setCheckpoints(cps);
           setDiff(df);
+          setExecutions(execs);
+          if (d.live_session) {
+            setLiveSession(d.live_session);
+          }
         }
       } catch (e) {
         if (!cancelled) onError(String(e));
@@ -145,7 +159,49 @@ export function TaskInspector({
     };
   }, [activeTaskId, task?.state, task?.updated_at]);
 
-  // Incremental log polling
+  // Incremental structured session event stream (long-poll while active)
+  useEffect(() => {
+    if (!activeTaskId) return;
+    let cancelled = false;
+    let cursor = 0;
+
+    const pump = async () => {
+      while (!cancelled) {
+        try {
+          const isActiveNow = Boolean(task && isTaskActive(task.state));
+          const resp = await api.getTaskEvents(
+            activeTaskId,
+            cursor,
+            200,
+            isActiveNow ? 1500 : 0,
+          );
+          if (cancelled) return;
+          if (resp.events.length > 0) {
+            cursor = Math.max(cursor, resp.last_seq);
+            setEvents((prev) => {
+              const seen = new Set(prev.map((e) => e.seq));
+              const fresh = resp.events.filter((e) => !seen.has(e.seq));
+              return fresh.length > 0 ? [...prev, ...fresh] : prev;
+            });
+          }
+          setLiveSession(resp.live_session);
+          if (!resp.running) {
+            await new Promise((r) => setTimeout(r, 4000));
+          }
+        } catch {
+          if (cancelled) return;
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
+    };
+
+    pump();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTaskId, task?.state]);
+
+  // Incremental raw log polling
   useEffect(() => {
     if (!activeTaskId) return;
     let cancelled = false;
@@ -177,12 +233,6 @@ export function TaskInspector({
       clearInterval(interval);
     };
   }, [activeTaskId, task?.state]);
-
-  useEffect(() => {
-    if (tab === "output") {
-      logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [logs, tab]);
 
   if (!task) {
     return (
@@ -233,7 +283,7 @@ export function TaskInspector({
   };
 
   const tabs: { id: InspectorTab; label: string; icon: typeof Terminal; count?: number }[] = [
-    { id: "output", label: "Live Output", icon: Terminal },
+    { id: "output", label: "Session", icon: Terminal },
     {
       id: "diff",
       label: "Git Diff",
@@ -505,33 +555,13 @@ export function TaskInspector({
       {/* Tab Body */}
       <div style={{ flex: 1, overflowY: "auto", padding: 18 }}>
         {tab === "output" && (
-          <div
-            style={{
-              background: "var(--bg-code)",
-              border: "1px solid var(--border-subtle)",
-              borderRadius: 8,
-              padding: 14,
-              minHeight: "100%",
-              color: "#cbd5e1",
-            }}
-          >
-            <pre
-              className="mono"
-              style={{
-                margin: 0,
-                fontSize: 12,
-                lineHeight: 1.6,
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-              }}
-            >
-              {logs ||
-                (active
-                  ? "Waiting for agent output..."
-                  : "No live output recorded for this task.")}
-            </pre>
-            <div ref={logEndRef} />
-          </div>
+          <SessionTimeline
+            active={active}
+            events={events}
+            liveSession={liveSession ?? detail?.live_session ?? null}
+            executions={executions}
+            rawLogs={logs}
+          />
         )}
 
         {tab === "diff" && (

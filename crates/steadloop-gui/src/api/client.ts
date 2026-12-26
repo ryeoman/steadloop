@@ -5,9 +5,11 @@ import type {
   EnsureDaemonResult,
   ExecutionRecord,
   GitDirInfo,
+  LiveSessionSnapshot,
   ProjectRecord,
   ProviderHealthRecord,
   TaskDetailResponse,
+  TaskEventsResponse,
   TaskLogsResponse,
   TaskRecord,
   TaskSpec,
@@ -40,6 +42,20 @@ export const api = {
   getTaskDiff: (id: string) => invoke<WorktreeDiff>("get_task_diff", { id }),
   getTaskLogs: (id: string, offset: number) =>
     invoke<TaskLogsResponse>("get_task_logs", { id, offset }),
+  getTaskEvents: (
+    id: string,
+    afterSeq: number,
+    limit: number,
+    waitMs: number,
+  ) =>
+    invoke<TaskEventsResponse>("get_task_events", {
+      id,
+      afterSeq,
+      limit,
+      waitMs,
+    }),
+  listActiveSessions: () =>
+    invoke<Record<string, LiveSessionSnapshot>>("list_active_sessions"),
 
   submitTask: (spec: TaskSpec) => invoke<TaskRecord>("submit_task", { spec }),
   resumeTask: (id: string) => invoke<TaskRecord>("resume_task", { id }),

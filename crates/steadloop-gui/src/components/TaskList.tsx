@@ -1,5 +1,9 @@
 import { Search } from "lucide-react";
-import type { TaskRecord, TaskState } from "../types/steadloop";
+import type {
+  LiveSessionSnapshot,
+  TaskRecord,
+  TaskState,
+} from "../types/steadloop";
 
 export type TaskFilter =
   | "all"
@@ -13,6 +17,7 @@ interface TaskListProps {
   selectedTaskId: string | null;
   filter: TaskFilter;
   searchQuery: string;
+  activeSessions?: Record<string, LiveSessionSnapshot>;
   onSelectTask: (id: string) => void;
   onChangeFilter: (f: TaskFilter) => void;
   onChangeSearch: (q: string) => void;
@@ -87,6 +92,7 @@ export function TaskList({
   selectedTaskId,
   filter,
   searchQuery,
+  activeSessions,
   onSelectTask,
   onChangeFilter,
   onChangeSearch,
@@ -286,6 +292,23 @@ export function TaskList({
                     </span>
                   )}
                 </div>
+
+                {isTaskActive(t.state) && activeSessions?.[t.id] && (
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 10.5,
+                      color: "var(--accent-text)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                    title={activeSessions[t.id].current_activity}
+                  >
+                    {activeSessions[t.id].phase}:{" "}
+                    {activeSessions[t.id].current_activity}
+                  </div>
+                )}
               </button>
             );
           })

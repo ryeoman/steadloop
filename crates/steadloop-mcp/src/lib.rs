@@ -106,6 +106,19 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "steadloop_get_session_events",
+            "description": "Retrieve normalized live session events (tool calls, assistant output, handoffs) for a task using cursor pagination",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "after_seq": { "type": "integer", "default": 0 },
+                    "limit": { "type": "integer", "default": 50 }
+                }
+            }
+        },
+        {
             "name": "steadloop_get_artifacts",
             "description": "Retrieve changed files and diff summaries for a task worktree",
             "inputSchema": {
@@ -213,6 +226,12 @@ async fn call_tool(client: &ApiClient, name: &str, args: Value) -> Result<Value>
             let tid = args["task_id"].as_str();
             Ok(serde_json::to_value(client.list_executions(tid).await?).unwrap())
         }
+        "steadloop_get_session_events" => {
+            let tid = args["task_id"].as_str().unwrap_or("");
+            let after_seq = args["after_seq"].as_u64().unwrap_or(0);
+            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+            Ok(serde_json::to_value(client.task_events(tid, after_seq, limit, 0).await?).unwrap())
+        }
         "steadloop_get_artifacts" => {
             let tid = args["task_id"].as_str().unwrap_or("");
             let detail = client.get_task(tid).await?;
@@ -282,6 +301,6 @@ mod tests {
         .await
         .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 10);
+        assert_eq!(tools, 11);
     }
 }
