@@ -3267,7 +3267,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "steadloop-api"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",
@@ -3286,7 +3286,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-cli"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-core"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-gui"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-hosts"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-mcp"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3354,7 +3354,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-providers"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3367,7 +3367,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-router"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "steadloop-core",
@@ -3375,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-runtime"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3390,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-storage"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "steadloop-worktree"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "serde",
  "steadloop-core",
