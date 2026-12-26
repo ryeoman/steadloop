@@ -1,0 +1,903 @@
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use steadloop_core::{
+    Checkpoint, CheckpointId, ExecutionId, ExecutionRecord,
+    ProjectId, ProjectRecord, ProviderHealthRecord, ProviderId, Result,
+    SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
+};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct Storage {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Storage {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = db_path.as_ref().parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path).map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let storage = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn =
+            Connection::open_in_memory().map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let storage = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                repo_path TEXT NOT NULL UNIQUE,
+                default_branch TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                role TEXT NOT NULL,
+                complexity TEXT NOT NULL,
+                effort TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                base_branch TEXT,
+                worktree_path TEXT,
+                branch_name TEXT,
+                routing_policy TEXT NOT NULL,
+                state TEXT NOT NULL,
+                assigned_provider TEXT,
+                assigned_model TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                handoff_count INTEGER NOT NULL DEFAULT 0,
+                lease_owner TEXT,
+                lease_pid INTEGER,
+                lease_expires_at TEXT,
+                idempotency_key TEXT UNIQUE,
+                acceptance_criteria TEXT NOT NULL,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS executions (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                status TEXT NOT NULL,
+                failure_kind TEXT,
+                output TEXT NOT NULL,
+                changed_files TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                attempt_number INTEGER NOT NULL,
+                previous_provider TEXT,
+                previous_model TEXT,
+                worktree_path TEXT NOT NULL,
+                branch_name TEXT NOT NULL,
+                base_commit_sha TEXT NOT NULL,
+                git_status TEXT NOT NULL,
+                changed_files TEXT NOT NULL,
+                diff_stat TEXT NOT NULL,
+                diff_excerpt TEXT NOT NULL,
+                completed_summary TEXT NOT NULL,
+                remaining_work TEXT NOT NULL,
+                failure_kind TEXT,
+                error_summary TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS provider_health (
+                provider TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                installed INTEGER NOT NULL,
+                authenticated INTEGER NOT NULL,
+                manually_disabled INTEGER NOT NULL DEFAULT 0,
+                cooldown_until TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                last_checked_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                entity_id TEXT,
+                details TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            ",
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|e| SteadloopError::Storage(format!("mutex poisoned: {e}")))
+    }
+
+    pub fn create_task(&self, spec: &TaskSpec) -> Result<TaskRecord> {
+        let mut conn = self.lock()?;
+        if let Some(ref key) = spec.idempotency_key {
+            if let Some(existing) = Self::get_task_by_idempotency_key_inner(&conn, key)? {
+                return Ok(existing);
+            }
+        }
+
+        let now = Utc::now();
+        let record = TaskRecord {
+            id: TaskId::new(),
+            title: spec.title.clone(),
+            prompt: spec.prompt.clone(),
+            role: spec.role,
+            complexity: spec.complexity,
+            effort: spec.effort,
+            repo_path: spec.repo_path.clone(),
+            base_branch: spec.base_branch.clone(),
+            worktree_path: None,
+            branch_name: None,
+            routing_policy: spec.routing_policy,
+            state: TaskState::Pending,
+            assigned_provider: None,
+            assigned_model: None,
+            attempt_count: 0,
+            handoff_count: 0,
+            lease_owner: None,
+            lease_pid: None,
+            lease_expires_at: None,
+            idempotency_key: spec.idempotency_key.clone(),
+            acceptance_criteria: spec.acceptance_criteria.clone(),
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO tasks (
+                id, title, prompt, role, complexity, effort, repo_path, base_branch,
+                worktree_path, branch_name, routing_policy, state, assigned_provider, assigned_model,
+                attempt_count, handoff_count, lease_owner, lease_pid, lease_expires_at,
+                idempotency_key, acceptance_criteria, last_error, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            params![
+                record.id.as_str(),
+                record.title,
+                record.prompt,
+                serde_json::to_string(&record.role).unwrap(),
+                serde_json::to_string(&record.complexity).unwrap(),
+                serde_json::to_string(&record.effort).unwrap(),
+                record.repo_path.to_string_lossy().to_string(),
+                record.base_branch,
+                Option::<String>::None,
+                Option::<String>::None,
+                serde_json::to_string(&record.routing_policy).unwrap(),
+                serde_json::to_string(&record.state).unwrap(),
+                Option::<String>::None,
+                Option::<String>::None,
+                record.attempt_count,
+                record.handoff_count,
+                Option::<String>::None,
+                Option::<u32>::None,
+                Option::<String>::None,
+                record.idempotency_key,
+                serde_json::to_string(&record.acceptance_criteria).unwrap(),
+                Option::<String>::None,
+                record.created_at.to_rfc3339(),
+                record.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+
+        Ok(record)
+    }
+
+    fn get_task_by_idempotency_key_inner(
+        conn: &Connection,
+        key: &str,
+    ) -> Result<Option<TaskRecord>> {
+        conn.query_row(
+            "SELECT * FROM tasks WHERE idempotency_key = ?1",
+            params![key],
+            Self::row_to_task,
+        )
+        .optional()
+        .map_err(|e| SteadloopError::Storage(e.to_string()))
+    }
+
+    pub fn get_task(&self, id: &TaskId) -> Result<TaskRecord> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT * FROM tasks WHERE id = ?1",
+            params![id.as_str()],
+            Self::row_to_task,
+        )
+        .optional()
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?
+        .ok_or_else(|| SteadloopError::NotFound(format!("task {id}")))
+    }
+
+    pub fn list_tasks(&self, state_filter: Option<TaskState>) -> Result<Vec<TaskRecord>> {
+        let conn = self.lock()?;
+        let mut out = Vec::new();
+        if let Some(state) = state_filter {
+            let state_str = serde_json::to_string(&state).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT * FROM tasks WHERE state = ?1 ORDER BY created_at DESC")
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![state_str], Self::row_to_task)
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT * FROM tasks ORDER BY created_at DESC")
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], Self::row_to_task)
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_task_worktree(
+        &self,
+        id: &TaskId,
+        worktree_path: &Path,
+        branch_name: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE tasks SET worktree_path = ?1, branch_name = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                worktree_path.to_string_lossy().to_string(),
+                branch_name,
+                now,
+                id.as_str()
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn transition_task(
+        &self,
+        id: &TaskId,
+        next: TaskState,
+        provider: Option<&ProviderId>,
+        model: Option<&str>,
+        last_error: Option<&str>,
+        inc_attempt: bool,
+        inc_handoff: bool,
+    ) -> Result<TaskRecord> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let current: TaskRecord = tx
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                Self::row_to_task,
+            )
+            .optional()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?
+            .ok_or_else(|| SteadloopError::NotFound(format!("task {id}")))?;
+
+        if !current.state.can_transition_to(next) {
+            return Err(SteadloopError::InvalidStateTransition {
+                from: current.state.to_string(),
+                to: next.to_string(),
+            });
+        }
+
+        let now = Utc::now();
+        let next_attempt = current.attempt_count + u32::from(inc_attempt);
+        let next_handoff = current.handoff_count + u32::from(inc_handoff);
+        let next_provider = provider
+            .map(|p| serde_json::to_string(p).unwrap())
+            .or_else(|| {
+                current
+                    .assigned_provider
+                    .as_ref()
+                    .map(|p| serde_json::to_string(p).unwrap())
+            });
+        let next_model = model
+            .map(str::to_string)
+            .or_else(|| current.assigned_model.clone());
+        let next_error = last_error.map(str::to_string);
+
+        tx.execute(
+            "UPDATE tasks SET state = ?1, assigned_provider = ?2, assigned_model = ?3,
+             attempt_count = ?4, handoff_count = ?5, last_error = ?6, updated_at = ?7
+             WHERE id = ?8",
+            params![
+                serde_json::to_string(&next).unwrap(),
+                next_provider,
+                next_model,
+                next_attempt,
+                next_handoff,
+                next_error,
+                now.to_rfc3339(),
+                id.as_str(),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+
+        let updated = tx
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                Self::row_to_task,
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(updated)
+    }
+
+    /// Atomically acquire a single-owner execution lease for a task.
+    pub fn acquire_lease(
+        &self,
+        id: &TaskId,
+        owner: &str,
+        pid: u32,
+        ttl_secs: u64,
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let now = Utc::now();
+        let expires = now + chrono::Duration::seconds(ttl_secs as i64);
+
+        let existing: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT lease_owner, lease_expires_at FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+
+        let Some((cur_owner, cur_exp)) = existing else {
+            return Err(SteadloopError::NotFound(format!("task {id}")));
+        };
+
+        if let (Some(o), Some(exp_str)) = (cur_owner, cur_exp) {
+            if let Ok(exp_dt) = DateTime::parse_from_rfc3339(&exp_str) {
+                if exp_dt.with_timezone(&Utc) > now && o != owner {
+                    return Err(SteadloopError::Conflict(format!(
+                        "task {id} already leased by {o} until {exp_str}"
+                    )));
+                }
+            }
+        }
+
+        tx.execute(
+            "UPDATE tasks SET lease_owner = ?1, lease_pid = ?2, lease_expires_at = ?3, updated_at = ?4 WHERE id = ?5",
+            params![owner, pid, expires.to_rfc3339(), now.to_rfc3339(), id.as_str()],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn release_lease(&self, id: &TaskId, owner: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE tasks SET lease_owner = NULL, lease_pid = NULL, lease_expires_at = NULL, updated_at = ?1
+             WHERE id = ?2 AND (lease_owner = ?3 OR lease_owner IS NULL)",
+            params![now, id.as_str(), owner],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn find_orphaned_running_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let conn = self.lock()?;
+        let running = serde_json::to_string(&TaskState::Running).unwrap();
+        let checkpointing = serde_json::to_string(&TaskState::Checkpointing).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT * FROM tasks WHERE state = ?1 OR state = ?2")
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![running, checkpointing], Self::row_to_task)
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_lease_force(&self, id: &TaskId) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE tasks SET lease_owner = NULL, lease_pid = NULL, lease_expires_at = NULL WHERE id = ?1",
+            params![id.as_str()],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn save_execution(&self, exec: &ExecutionRecord) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO executions (
+                id, task_id, provider, model, status, failure_kind, output, changed_files,
+                duration_ms, started_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                exec.id.as_str(),
+                exec.task_id.as_str(),
+                serde_json::to_string(&exec.provider).unwrap(),
+                exec.model,
+                serde_json::to_string(&exec.status).unwrap(),
+                exec.failure_kind.map(|f| serde_json::to_string(&f).unwrap()),
+                exec.output,
+                serde_json::to_string(&exec.changed_files).unwrap(),
+                exec.duration_ms as i64,
+                exec.started_at.to_rfc3339(),
+                exec.finished_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_executions(&self, task_id: Option<&TaskId>) -> Result<Vec<ExecutionRecord>> {
+        let conn = self.lock()?;
+        let mut out = Vec::new();
+        if let Some(tid) = task_id {
+            let mut stmt = conn
+                .prepare("SELECT * FROM executions WHERE task_id = ?1 ORDER BY started_at ASC")
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![tid.as_str()], Self::row_to_execution)
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT * FROM executions ORDER BY started_at DESC")
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], Self::row_to_execution)
+                .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_checkpoint(&self, cp: &Checkpoint) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO checkpoints (
+                id, task_id, attempt_number, previous_provider, previous_model,
+                worktree_path, branch_name, base_commit_sha, git_status, changed_files,
+                diff_stat, diff_excerpt, completed_summary, remaining_work,
+                failure_kind, error_summary, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                cp.id.as_str(),
+                cp.task_id.as_str(),
+                cp.attempt_number,
+                cp.previous_provider
+                    .as_ref()
+                    .map(|p| serde_json::to_string(p).unwrap()),
+                cp.previous_model,
+                cp.worktree_path.to_string_lossy().to_string(),
+                cp.branch_name,
+                cp.base_commit_sha,
+                cp.git_status,
+                serde_json::to_string(&cp.changed_files).unwrap(),
+                cp.diff_stat,
+                cp.diff_excerpt,
+                cp.completed_summary,
+                cp.remaining_work,
+                cp.failure_kind.map(|f| serde_json::to_string(&f).unwrap()),
+                cp.error_summary,
+                cp.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn latest_checkpoint(&self, task_id: &TaskId) -> Result<Option<Checkpoint>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT * FROM checkpoints WHERE task_id = ?1 ORDER BY created_at DESC LIMIT 1",
+            params![task_id.as_str()],
+            Self::row_to_checkpoint,
+        )
+        .optional()
+        .map_err(|e| SteadloopError::Storage(e.to_string()))
+    }
+
+    pub fn upsert_provider_health(&self, h: &ProviderHealthRecord) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO provider_health (
+                provider, state, installed, authenticated, manually_disabled,
+                cooldown_until, consecutive_failures, last_error, last_checked_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(provider) DO UPDATE SET
+                state = excluded.state,
+                installed = excluded.installed,
+                authenticated = excluded.authenticated,
+                manually_disabled = excluded.manually_disabled,
+                cooldown_until = excluded.cooldown_until,
+                consecutive_failures = excluded.consecutive_failures,
+                last_error = excluded.last_error,
+                last_checked_at = excluded.last_checked_at",
+            params![
+                serde_json::to_string(&h.provider).unwrap(),
+                serde_json::to_string(&h.state).unwrap(),
+                i32::from(h.installed),
+                i32::from(h.authenticated),
+                i32::from(h.manually_disabled),
+                h.cooldown_until.map(|d| d.to_rfc3339()),
+                h.consecutive_failures,
+                h.last_error,
+                h.last_checked_at.map(|d| d.to_rfc3339()),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_provider_health(&self, provider: &ProviderId) -> Result<Option<ProviderHealthRecord>> {
+        let conn = self.lock()?;
+        let p_str = serde_json::to_string(provider).unwrap();
+        conn.query_row(
+            "SELECT * FROM provider_health WHERE provider = ?1",
+            params![p_str],
+            Self::row_to_provider_health,
+        )
+        .optional()
+        .map_err(|e| SteadloopError::Storage(e.to_string()))
+    }
+
+    pub fn list_provider_health(&self) -> Result<Vec<ProviderHealthRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT * FROM provider_health ORDER BY provider ASC")
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::row_to_provider_health)
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_project(
+        &self,
+        name: &str,
+        repo_path: &Path,
+        default_branch: Option<&str>,
+    ) -> Result<ProjectRecord> {
+        let conn = self.lock()?;
+        let record = ProjectRecord {
+            id: ProjectId::new(),
+            name: name.to_string(),
+            repo_path: repo_path.to_path_buf(),
+            default_branch: default_branch.map(str::to_string),
+            created_at: Utc::now(),
+        };
+        conn.execute(
+            "INSERT INTO projects (id, name, repo_path, default_branch, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                record.id.as_str(),
+                record.name,
+                record.repo_path.to_string_lossy().to_string(),
+                record.default_branch,
+                record.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(record)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, repo_path, default_branch, created_at FROM projects ORDER BY created_at DESC")
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let repo_path: String = row.get(2)?;
+                let default_branch: Option<String> = row.get(3)?;
+                let created_at: String = row.get(4)?;
+                Ok(ProjectRecord {
+                    id: ProjectId::from_string(id),
+                    name,
+                    repo_path: PathBuf::from(repo_path),
+                    default_branch,
+                    created_at: parse_dt(&created_at),
+                })
+            })
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_project(&self, id_or_name: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM projects WHERE id = ?1 OR name = ?1",
+                params![id_or_name],
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(n > 0)
+    }
+
+    pub fn append_audit_log(
+        &self,
+        event_type: &str,
+        entity_id: Option<&str>,
+        details: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO audit_logs (event_type, entity_id, details, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![event_type, entity_id, details, Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+        let id: String = row.get("id")?;
+        let role_s: String = row.get("role")?;
+        let comp_s: String = row.get("complexity")?;
+        let eff_s: String = row.get("effort")?;
+        let rp_s: String = row.get("repo_path")?;
+        let wt_s: Option<String> = row.get("worktree_path")?;
+        let pol_s: String = row.get("routing_policy")?;
+        let state_s: String = row.get("state")?;
+        let prov_s: Option<String> = row.get("assigned_provider")?;
+        let exp_s: Option<String> = row.get("lease_expires_at")?;
+        let acc_s: String = row.get("acceptance_criteria")?;
+        let created_s: String = row.get("created_at")?;
+        let updated_s: String = row.get("updated_at")?;
+
+        Ok(TaskRecord {
+            id: TaskId::from_string(id),
+            title: row.get("title")?,
+            prompt: row.get("prompt")?,
+            role: serde_json::from_str(&role_s).unwrap(),
+            complexity: serde_json::from_str(&comp_s).unwrap(),
+            effort: serde_json::from_str(&eff_s).unwrap(),
+            repo_path: PathBuf::from(rp_s),
+            base_branch: row.get("base_branch")?,
+            worktree_path: wt_s.map(PathBuf::from),
+            branch_name: row.get("branch_name")?,
+            routing_policy: serde_json::from_str(&pol_s).unwrap(),
+            state: serde_json::from_str(&state_s).unwrap(),
+            assigned_provider: prov_s.and_then(|s| serde_json::from_str(&s).ok()),
+            assigned_model: row.get("assigned_model")?,
+            attempt_count: row.get("attempt_count")?,
+            handoff_count: row.get("handoff_count")?,
+            lease_owner: row.get("lease_owner")?,
+            lease_pid: row.get("lease_pid")?,
+            lease_expires_at: exp_s.map(|s| parse_dt(&s)),
+            idempotency_key: row.get("idempotency_key")?,
+            acceptance_criteria: serde_json::from_str(&acc_s).unwrap_or_default(),
+            last_error: row.get("last_error")?,
+            created_at: parse_dt(&created_s),
+            updated_at: parse_dt(&updated_s),
+        })
+    }
+
+    fn row_to_execution(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionRecord> {
+        let id: String = row.get("id")?;
+        let task_id: String = row.get("task_id")?;
+        let prov_s: String = row.get("provider")?;
+        let status_s: String = row.get("status")?;
+        let fk_s: Option<String> = row.get("failure_kind")?;
+        let cf_s: String = row.get("changed_files")?;
+        let dur: i64 = row.get("duration_ms")?;
+        let started_s: String = row.get("started_at")?;
+        let finished_s: String = row.get("finished_at")?;
+
+        Ok(ExecutionRecord {
+            id: ExecutionId::from_string(id),
+            task_id: TaskId::from_string(task_id),
+            provider: serde_json::from_str(&prov_s).unwrap(),
+            model: row.get("model")?,
+            status: serde_json::from_str(&status_s).unwrap(),
+            failure_kind: fk_s.and_then(|s| serde_json::from_str(&s).ok()),
+            output: row.get("output")?,
+            changed_files: serde_json::from_str(&cf_s).unwrap_or_default(),
+            duration_ms: dur.max(0) as u64,
+            started_at: parse_dt(&started_s),
+            finished_at: parse_dt(&finished_s),
+        })
+    }
+
+    fn row_to_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<Checkpoint> {
+        let id: String = row.get("id")?;
+        let task_id: String = row.get("task_id")?;
+        let prov_s: Option<String> = row.get("previous_provider")?;
+        let wt_s: String = row.get("worktree_path")?;
+        let cf_s: String = row.get("changed_files")?;
+        let fk_s: Option<String> = row.get("failure_kind")?;
+        let created_s: String = row.get("created_at")?;
+
+        Ok(Checkpoint {
+            id: CheckpointId::from_string(id),
+            task_id: TaskId::from_string(task_id),
+            attempt_number: row.get("attempt_number")?,
+            previous_provider: prov_s.and_then(|s| serde_json::from_str(&s).ok()),
+            previous_model: row.get("previous_model")?,
+            worktree_path: PathBuf::from(wt_s),
+            branch_name: row.get("branch_name")?,
+            base_commit_sha: row.get("base_commit_sha")?,
+            git_status: row.get("git_status")?,
+            changed_files: serde_json::from_str(&cf_s).unwrap_or_default(),
+            diff_stat: row.get("diff_stat")?,
+            diff_excerpt: row.get("diff_excerpt")?,
+            completed_summary: row.get("completed_summary")?,
+            remaining_work: row.get("remaining_work")?,
+            failure_kind: fk_s.and_then(|s| serde_json::from_str(&s).ok()),
+            error_summary: row.get("error_summary")?,
+            created_at: parse_dt(&created_s),
+        })
+    }
+
+    fn row_to_provider_health(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderHealthRecord> {
+        let prov_s: String = row.get("provider")?;
+        let state_s: String = row.get("state")?;
+        let cd_s: Option<String> = row.get("cooldown_until")?;
+        let lc_s: Option<String> = row.get("last_checked_at")?;
+        Ok(ProviderHealthRecord {
+            provider: serde_json::from_str(&prov_s).unwrap(),
+            state: serde_json::from_str(&state_s).unwrap(),
+            installed: row.get::<_, i32>("installed")? != 0,
+            authenticated: row.get::<_, i32>("authenticated")? != 0,
+            manually_disabled: row.get::<_, i32>("manually_disabled")? != 0,
+            cooldown_until: cd_s.map(|s| parse_dt(&s)),
+            consecutive_failures: row.get("consecutive_failures")?,
+            last_error: row.get("last_error")?,
+            last_checked_at: lc_s.map(|s| parse_dt(&s)),
+        })
+    }
+}
+
+fn parse_dt(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steadloop_core::{AgentRole, EffortLevel, FailureKind, RoutingPolicy, TaskComplexity};
+
+    fn sample_spec(key: Option<&str>) -> TaskSpec {
+        TaskSpec {
+            title: "Implement auth".into(),
+            prompt: "Add JWT middleware".into(),
+            role: AgentRole::Coder,
+            complexity: TaskComplexity::Medium,
+            effort: EffortLevel::Medium,
+            repo_path: PathBuf::from("/tmp/repo"),
+            base_branch: Some("main".into()),
+            routing_policy: RoutingPolicy::Balanced,
+            idempotency_key: key.map(str::to_string),
+            acceptance_criteria: vec!["cargo test passes".into()],
+        }
+    }
+
+    #[test]
+    fn idempotency_and_lease_exclusivity() {
+        let store = Storage::open_in_memory().unwrap();
+        let t1 = store.create_task(&sample_spec(Some("k1"))).unwrap();
+        let t2 = store.create_task(&sample_spec(Some("k1"))).unwrap();
+        assert_eq!(t1.id, t2.id);
+
+        store.acquire_lease(&t1.id, "worker-a", 100, 60).unwrap();
+        let err = store.acquire_lease(&t1.id, "worker-b", 101, 60).unwrap_err();
+        assert!(matches!(err, SteadloopError::Conflict(_)));
+
+        store.release_lease(&t1.id, "worker-a").unwrap();
+        store.acquire_lease(&t1.id, "worker-b", 101, 60).unwrap();
+    }
+
+    #[test]
+    fn state_transitions_and_checkpoints() {
+        let store = Storage::open_in_memory().unwrap();
+        let t = store.create_task(&sample_spec(None)).unwrap();
+        let t = store
+            .transition_task(
+                &t.id,
+                TaskState::Assigned,
+                Some(&ProviderId::ClaudeCode),
+                Some("claude-sonnet"),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(t.state, TaskState::Assigned);
+
+        let cp = Checkpoint {
+            id: CheckpointId::new(),
+            task_id: t.id.clone(),
+            attempt_number: 1,
+            previous_provider: Some(ProviderId::ClaudeCode),
+            previous_model: Some("claude-sonnet".into()),
+            worktree_path: PathBuf::from("/tmp/wt"),
+            branch_name: "steadloop/1".into(),
+            base_commit_sha: "abc123".into(),
+            git_status: "M src/lib.rs".into(),
+            changed_files: vec![PathBuf::from("src/lib.rs")],
+            diff_stat: "1 file changed".into(),
+            diff_excerpt: "+fn hello() {}".into(),
+            completed_summary: "Started auth".into(),
+            remaining_work: "Finish tests".into(),
+            failure_kind: Some(FailureKind::RateLimit),
+            error_summary: Some("429".into()),
+            created_at: Utc::now(),
+        };
+        store.save_checkpoint(&cp).unwrap();
+        let loaded = store.latest_checkpoint(&t.id).unwrap().unwrap();
+        assert_eq!(loaded.id, cp.id);
+        assert_eq!(loaded.changed_files, vec![PathBuf::from("src/lib.rs")]);
+    }
+}
