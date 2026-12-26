@@ -20,6 +20,34 @@ fn default_update_repo() -> String {
     "ryeoman/steadloop".to_string()
 }
 
+fn default_max_concurrent_tasks() -> usize {
+    4
+}
+
+fn default_max_cooldown_resumes() -> u32 {
+    12
+}
+
+fn default_scheduler_sweep_secs() -> u64 {
+    30
+}
+
+fn default_sse_ring_buffer_size() -> usize {
+    2048
+}
+
+fn default_sse_keepalive_secs() -> u64 {
+    15
+}
+
+fn default_shutdown_drain_secs() -> u64 {
+    15
+}
+
+fn default_cancel_grace_secs() -> u64 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteadloopConfig {
     pub home_dir: PathBuf,
@@ -41,6 +69,20 @@ pub struct SteadloopConfig {
     pub check_updates: bool,
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
+    #[serde(default = "default_max_concurrent_tasks")]
+    pub max_concurrent_tasks: usize,
+    #[serde(default = "default_max_cooldown_resumes")]
+    pub max_cooldown_resumes: u32,
+    #[serde(default = "default_scheduler_sweep_secs")]
+    pub scheduler_sweep_secs: u64,
+    #[serde(default = "default_sse_ring_buffer_size")]
+    pub sse_ring_buffer_size: usize,
+    #[serde(default = "default_sse_keepalive_secs")]
+    pub sse_keepalive_secs: u64,
+    #[serde(default = "default_shutdown_drain_secs")]
+    pub shutdown_drain_secs: u64,
+    #[serde(default = "default_cancel_grace_secs")]
+    pub cancel_grace_secs: u64,
 }
 
 impl SteadloopConfig {
@@ -73,6 +115,13 @@ impl SteadloopConfig {
             models: HashMap::new(),
             check_updates: true,
             update_repo: default_update_repo(),
+            max_concurrent_tasks: default_max_concurrent_tasks(),
+            max_cooldown_resumes: default_max_cooldown_resumes(),
+            scheduler_sweep_secs: default_scheduler_sweep_secs(),
+            sse_ring_buffer_size: default_sse_ring_buffer_size(),
+            sse_keepalive_secs: default_sse_keepalive_secs(),
+            shutdown_drain_secs: default_shutdown_drain_secs(),
+            cancel_grace_secs: default_cancel_grace_secs(),
         }
     }
 
@@ -110,5 +159,39 @@ impl SteadloopConfig {
             fs::set_permissions(&self.auth_token_path, fs::Permissions::from_mode(0o600))?;
         }
         Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_toml_deserializes_with_v06_defaults() {
+        let raw = r#"
+            home_dir = "/tmp/sl"
+            db_path = "/tmp/sl/steadloop.db"
+            api_bind = "127.0.0.1:47821"
+            auth_token_path = "/tmp/sl/auth.token"
+            pid_file_path = "/tmp/sl/steadloopd.pid"
+            default_routing_policy = "balanced"
+            max_handoffs = 6
+            max_transient_retries = 2
+            max_delegation_depth = 2
+            rate_limit_cooldown_secs = 300
+            lease_duration_secs = 600
+            execution_timeout_secs = 900
+            [billing]
+            mode = "subscription_only"
+            allow_api_fallback = false
+        "#;
+        let cfg: SteadloopConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.max_concurrent_tasks, 4);
+        assert_eq!(cfg.max_cooldown_resumes, 12);
+        assert_eq!(cfg.scheduler_sweep_secs, 30);
+        assert_eq!(cfg.sse_ring_buffer_size, 2048);
+        assert_eq!(cfg.sse_keepalive_secs, 15);
+        assert_eq!(cfg.shutdown_drain_secs, 15);
+        assert_eq!(cfg.cancel_grace_secs, 3);
     }
 }

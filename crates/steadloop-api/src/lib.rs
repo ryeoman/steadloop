@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
+pub use steadloop_core::TaskConflictInfo;
 use steadloop_core::{
     AgentEvent, Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord,
     ProviderHealthRecord, ProviderId, Result, SteadloopError, TaskId, TaskRecord, TaskSpec,
@@ -110,12 +111,6 @@ pub struct TaskEventsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckQuery {
     pub force: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskConflictInfo {
-    pub conflicting_task_ids: Vec<String>,
-    pub overlapping_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

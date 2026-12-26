@@ -268,6 +268,8 @@ impl Storage {
             archived_at: None,
             provider_lineage: Vec::new(),
             depends_on: deduped_deps,
+            blocked_reason: None,
+            cooldown_retry_count: 0,
         };
 
         let tx = conn
@@ -1107,6 +1109,8 @@ impl Storage {
             archived_at: archived_s.map(|s| parse_dt(&s)),
             provider_lineage: serde_json::from_str(&lineage_s).unwrap_or_default(),
             depends_on: serde_json::from_str(&depends_s).unwrap_or_default(),
+            blocked_reason: None,
+            cooldown_retry_count: 0,
         })
     }
 

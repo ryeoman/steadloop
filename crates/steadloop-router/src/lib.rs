@@ -159,6 +159,8 @@ mod tests {
             archived_at: None,
             provider_lineage: vec![],
             depends_on: vec![],
+            blocked_reason: None,
+            cooldown_retry_count: 0,
         }
     }
 
