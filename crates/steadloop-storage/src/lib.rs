@@ -3,9 +3,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use steadloop_core::{
-    AgentEvent, AgentEventKind, Checkpoint, CheckpointId, ExecutionId, ExecutionRecord,
-    ExecutionStatus, ProjectId, ProjectRecord, ProviderHealthRecord, ProviderId, Result,
-    SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
+    AgentEvent, AgentEventKind, BlockedReason, Checkpoint, CheckpointId, ExecutionId,
+    ExecutionRecord, ExecutionStatus, ProjectId, ProjectRecord, ProviderHealthRecord, ProviderId,
+    Result, SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
 };
 
 #[derive(Clone)]
@@ -171,6 +171,13 @@ impl Storage {
             "tasks",
             "depends_on_json",
             "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        Self::ensure_column(&conn, "tasks", "blocked_reason", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "tasks",
+            "cooldown_retry_count",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         Self::ensure_column(&conn, "projects", "run_command", "TEXT")?;
         Ok(())
@@ -472,12 +479,19 @@ impl Storage {
             next_lineage.push(p.clone());
         }
         let next_lineage_json = serde_json::to_string(&next_lineage).unwrap();
+        let next_blocked_reason = if next == TaskState::Blocked {
+            current
+                .blocked_reason
+                .map(|r| serde_json::to_string(&r).unwrap())
+        } else {
+            None
+        };
 
         tx.execute(
             "UPDATE tasks SET state = ?1, assigned_provider = ?2, assigned_model = ?3,
              attempt_count = ?4, handoff_count = ?5, last_error = ?6, updated_at = ?7,
-             provider_lineage_json = ?8
-             WHERE id = ?9",
+             provider_lineage_json = ?8, blocked_reason = ?9
+             WHERE id = ?10",
             params![
                 serde_json::to_string(&next).unwrap(),
                 next_provider,
@@ -487,6 +501,7 @@ impl Storage {
                 next_error,
                 now.to_rfc3339(),
                 next_lineage_json,
+                next_blocked_reason,
                 id.as_str(),
             ],
         )
@@ -551,6 +566,113 @@ impl Storage {
         tx.commit()
             .map_err(|e| SteadloopError::Storage(e.to_string()))?;
         Ok(updated)
+    }
+
+    pub fn set_task_blocked_reason(
+        &self,
+        id: &TaskId,
+        reason: Option<BlockedReason>,
+    ) -> Result<TaskRecord> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        if exists.is_none() {
+            return Err(SteadloopError::NotFound(format!("task {id}")));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let reason_json = reason.map(|r| serde_json::to_string(&r).unwrap());
+        tx.execute(
+            "UPDATE tasks SET blocked_reason = ?1, updated_at = ?2 WHERE id = ?3",
+            params![reason_json, now, id.as_str()],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+
+        let updated = tx
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                Self::row_to_task,
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(updated)
+    }
+
+    pub fn increment_cooldown_retry(&self, id: &TaskId) -> Result<u32> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let now = Utc::now().to_rfc3339();
+        let changed = tx
+            .execute(
+                "UPDATE tasks SET cooldown_retry_count = cooldown_retry_count + 1, updated_at = ?1 WHERE id = ?2",
+                params![now, id.as_str()],
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        if changed == 0 {
+            return Err(SteadloopError::NotFound(format!("task {id}")));
+        }
+        let count: u32 = tx
+            .query_row(
+                "SELECT cooldown_retry_count FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(count)
+    }
+
+    pub fn reset_cooldown_retry(&self, id: &TaskId) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        let changed = conn
+            .execute(
+                "UPDATE tasks SET cooldown_retry_count = 0, updated_at = ?1 WHERE id = ?2",
+                params![now, id.as_str()],
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        if changed == 0 {
+            return Err(SteadloopError::NotFound(format!("task {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn list_auto_resumable_blocked_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let conn = self.lock()?;
+        let blocked_state = serde_json::to_string(&TaskState::Blocked).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM tasks WHERE state = ?1 AND blocked_reason IS NOT NULL ORDER BY created_at ASC",
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![blocked_state], Self::row_to_task)
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let task = r.map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            if task
+                .blocked_reason
+                .is_some_and(|reason| reason.is_auto_resumable())
+            {
+                out.push(task);
+            }
+        }
+        Ok(out)
     }
 
     /// Atomically acquire a single-owner execution lease for a task.
@@ -1080,6 +1202,13 @@ impl Storage {
         let depends_s: String = row
             .get("depends_on_json")
             .unwrap_or_else(|_| "[]".to_string());
+        let blocked_reason_s: Option<String> = row.get("blocked_reason").unwrap_or(None);
+        let blocked_reason = blocked_reason_s.and_then(|s| {
+            serde_json::from_str::<BlockedReason>(&s)
+                .or_else(|_| serde_json::from_value::<BlockedReason>(serde_json::Value::String(s)))
+                .ok()
+        });
+        let cooldown_retry_count: u32 = row.get("cooldown_retry_count").unwrap_or(0);
 
         Ok(TaskRecord {
             id: TaskId::from_string(id),
@@ -1109,8 +1238,8 @@ impl Storage {
             archived_at: archived_s.map(|s| parse_dt(&s)),
             provider_lineage: serde_json::from_str(&lineage_s).unwrap_or_default(),
             depends_on: serde_json::from_str(&depends_s).unwrap_or_default(),
-            blocked_reason: None,
-            cooldown_retry_count: 0,
+            blocked_reason,
+            cooldown_retry_count,
         })
     }
 
@@ -1538,5 +1667,213 @@ mod tests {
             .set_project_run_command(proj.id.as_str(), Some("   "))
             .unwrap();
         assert!(cleared.run_command.is_none());
+    }
+
+    #[test]
+    fn blocked_reason_and_cooldown_retry_persist_and_clear_on_resume() {
+        let storage = Storage::open_in_memory().unwrap();
+        let task = storage.create_task(&sample_spec(None)).unwrap();
+        storage
+            .transition_task(
+                &task.id,
+                TaskState::Blocked,
+                None,
+                None,
+                Some("cd"),
+                false,
+                false,
+            )
+            .unwrap();
+        let blocked = storage
+            .set_task_blocked_reason(&task.id, Some(BlockedReason::CooldownWaiting))
+            .unwrap();
+        assert_eq!(blocked.blocked_reason, Some(BlockedReason::CooldownWaiting));
+        assert_eq!(storage.increment_cooldown_retry(&task.id).unwrap(), 1);
+        assert_eq!(
+            storage.list_auto_resumable_blocked_tasks().unwrap().len(),
+            1
+        );
+
+        // Legacy NULL blocked_reason is treated as human-gated
+        let legacy = storage.create_task(&sample_spec(None)).unwrap();
+        storage
+            .transition_task(
+                &legacy.id,
+                TaskState::Blocked,
+                None,
+                None,
+                Some("old"),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            storage.list_auto_resumable_blocked_tasks().unwrap().len(),
+            1
+        );
+
+        let resumed = storage
+            .transition_task(&task.id, TaskState::Pending, None, None, None, false, false)
+            .unwrap();
+        assert_eq!(resumed.blocked_reason, None);
+        storage.reset_cooldown_retry(&task.id).unwrap();
+        assert_eq!(storage.get_task(&task.id).unwrap().cooldown_retry_count, 0);
+    }
+
+    #[test]
+    fn blocked_reason_filtering_transitions_and_legacy_db_migration() {
+        let storage = Storage::open_in_memory().unwrap();
+
+        // Non-auto-resumable reason is persisted but excluded from auto-resumable list
+        let auth_task = storage.create_task(&sample_spec(None)).unwrap();
+        storage
+            .transition_task(
+                &auth_task.id,
+                TaskState::Blocked,
+                None,
+                None,
+                Some("auth"),
+                false,
+                false,
+            )
+            .unwrap();
+        let auth_blocked = storage
+            .set_task_blocked_reason(&auth_task.id, Some(BlockedReason::AuthRequired))
+            .unwrap();
+        assert_eq!(
+            auth_blocked.blocked_reason,
+            Some(BlockedReason::AuthRequired)
+        );
+        assert!(
+            storage
+                .list_auto_resumable_blocked_tasks()
+                .unwrap()
+                .is_empty()
+        );
+
+        // NoAvailableProvider is auto-resumable; Blocked -> Blocked preserves reason
+        let no_prov = storage.create_task(&sample_spec(None)).unwrap();
+        storage
+            .transition_task(
+                &no_prov.id,
+                TaskState::Blocked,
+                None,
+                None,
+                Some("none"),
+                false,
+                false,
+            )
+            .unwrap();
+        storage
+            .set_task_blocked_reason(&no_prov.id, Some(BlockedReason::NoAvailableProvider))
+            .unwrap();
+        let still_blocked = storage
+            .transition_task(
+                &no_prov.id,
+                TaskState::Blocked,
+                None,
+                None,
+                Some("still"),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            still_blocked.blocked_reason,
+            Some(BlockedReason::NoAvailableProvider)
+        );
+        let resumable = storage.list_auto_resumable_blocked_tasks().unwrap();
+        assert_eq!(resumable.len(), 1);
+        assert_eq!(resumable[0].id, no_prov.id);
+
+        // Transitioning to Failed clears blocked_reason
+        let failed = storage
+            .transition_task(
+                &no_prov.id,
+                TaskState::Failed,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(failed.blocked_reason, None);
+
+        // Unknown task IDs return NotFound
+        let missing = TaskId::from_string("missing-task");
+        assert!(matches!(
+            storage.set_task_blocked_reason(&missing, None),
+            Err(SteadloopError::NotFound(_))
+        ));
+        assert!(matches!(
+            storage.increment_cooldown_retry(&missing),
+            Err(SteadloopError::NotFound(_))
+        ));
+        assert!(matches!(
+            storage.reset_cooldown_retry(&missing),
+            Err(SteadloopError::NotFound(_))
+        ));
+
+        // Legacy file DB missing blocked_reason / cooldown_retry_count migrates cleanly
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    complexity TEXT NOT NULL,
+                    effort TEXT NOT NULL,
+                    repo_path TEXT NOT NULL,
+                    base_branch TEXT,
+                    worktree_path TEXT,
+                    branch_name TEXT,
+                    routing_policy TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    assigned_provider TEXT,
+                    assigned_model TEXT,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    handoff_count INTEGER NOT NULL DEFAULT 0,
+                    lease_owner TEXT,
+                    lease_pid INTEGER,
+                    lease_expires_at TEXT,
+                    idempotency_key TEXT UNIQUE,
+                    acceptance_criteria TEXT NOT NULL,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO tasks (id, title, prompt, role, complexity, effort, repo_path, routing_policy, state, acceptance_criteria, created_at, updated_at)
+                 VALUES (?1, 't', 'p', ?2, ?3, ?4, '/tmp', ?5, ?6, '[]', ?7, ?7)",
+                params![
+                    "legacy-1",
+                    serde_json::to_string(&AgentRole::Coder).unwrap(),
+                    serde_json::to_string(&TaskComplexity::Medium).unwrap(),
+                    serde_json::to_string(&EffortLevel::Medium).unwrap(),
+                    serde_json::to_string(&RoutingPolicy::Balanced).unwrap(),
+                    serde_json::to_string(&TaskState::Blocked).unwrap(),
+                    now,
+                ],
+            )
+            .unwrap();
+        }
+        let migrated = Storage::open(&db_path).unwrap();
+        let legacy_task = migrated.get_task(&TaskId::from_string("legacy-1")).unwrap();
+        assert_eq!(legacy_task.blocked_reason, None);
+        assert_eq!(legacy_task.cooldown_retry_count, 0);
+        assert!(
+            migrated
+                .list_auto_resumable_blocked_tasks()
+                .unwrap()
+                .is_empty()
+        );
     }
 }
