@@ -232,7 +232,10 @@ impl ClaudeStreamParser {
                     .get("is_error")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let output_summary = block.get("content").map(summarize_value).unwrap_or_default();
+                let output_summary = block
+                    .get("content")
+                    .map(summarize_value)
+                    .unwrap_or_default();
                 out.push(AgentEventKind::ToolCallFinished {
                     call_id,
                     tool_name,
@@ -412,11 +415,7 @@ impl AgyStreamParser {
                     .or_else(|| val.get("tool_name"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .or_else(|| {
-                        call_id
-                            .as_ref()
-                            .and_then(|id| self.active_tools.remove(id))
-                    })
+                    .or_else(|| call_id.as_ref().and_then(|id| self.active_tools.remove(id)))
                     .unwrap_or_else(|| "tool".to_string());
                 let ok = !val
                     .get("is_error")
@@ -701,7 +700,11 @@ mod tests {
         );
         assert!(matches!(
             &evs[0],
-            AgentEventKind::UsageUpdated { input_tokens: Some(100), output_tokens: Some(50), .. }
+            AgentEventKind::UsageUpdated {
+                input_tokens: Some(100),
+                output_tokens: Some(50),
+                ..
+            }
         ));
     }
 }

@@ -125,6 +125,7 @@ pub fn classify_cli_failure(exit_code: Option<i32>, combined_output: &str) -> Fa
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_command_with_cancel<FOut, FErr>(
     mut cmd: Command,
     timeout: Duration,
@@ -240,7 +241,10 @@ where
     }
 }
 
-fn emit_events(tx: Option<&mpsc::UnboundedSender<ProviderStreamEvent>>, kinds: Vec<AgentEventKind>) {
+fn emit_events(
+    tx: Option<&mpsc::UnboundedSender<ProviderStreamEvent>>,
+    kinds: Vec<AgentEventKind>,
+) {
     if let Some(sender) = tx {
         for kind in kinds {
             let _ = sender.send(ProviderStreamEvent { kind });
@@ -902,7 +906,10 @@ impl AgentProvider for MockProvider {
         };
 
         let mock_session_id = format!("mock-session-{}", req.execution_id);
-        let model_name = req.model.clone().unwrap_or_else(|| "mock-model".to_string());
+        let model_name = req
+            .model
+            .clone()
+            .unwrap_or_else(|| "mock-model".to_string());
         if let Some(ref tx) = req.event_tx {
             let _ = tx.send(ProviderStreamEvent {
                 kind: AgentEventKind::SessionStarted {

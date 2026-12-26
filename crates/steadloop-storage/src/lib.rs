@@ -529,10 +529,7 @@ impl Storage {
 
     pub fn save_execution(&self, exec: &ExecutionRecord) -> Result<()> {
         let conn = self.lock()?;
-        let finished_str = exec
-            .finished_at
-            .map(|d| d.to_rfc3339())
-            .unwrap_or_default();
+        let finished_str = exec.finished_at.map(|d| d.to_rfc3339()).unwrap_or_default();
         conn.execute(
             "INSERT INTO executions (
                 id, task_id, provider, model, status, failure_kind, output, changed_files,
@@ -603,8 +600,8 @@ impl Storage {
             )
             .map_err(|e| SteadloopError::Storage(e.to_string()))?;
         let now = Utc::now();
-        let payload_json = serde_json::to_string(kind)
-            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let payload_json =
+            serde_json::to_string(kind).map_err(|e| SteadloopError::Storage(e.to_string()))?;
         tx.execute(
             "INSERT INTO execution_events (
                 task_id, seq, execution_id, attempt_number, provider, kind, payload_json, created_at
@@ -1005,11 +1002,9 @@ impl Storage {
             attempt_number,
             provider: serde_json::from_str(&prov_s).unwrap(),
             timestamp: parse_dt(&created_s),
-            kind: serde_json::from_str(&payload_json).unwrap_or_else(|_| {
-                AgentEventKind::RawLine {
-                    stream: steadloop_core::OutputStream::Stdout,
-                    text: payload_json,
-                }
+            kind: serde_json::from_str(&payload_json).unwrap_or(AgentEventKind::RawLine {
+                stream: steadloop_core::OutputStream::Stdout,
+                text: payload_json,
             }),
         })
     }

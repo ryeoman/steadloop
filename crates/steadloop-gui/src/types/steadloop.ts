@@ -269,6 +269,7 @@ export interface ProjectRecord {
 
 export interface DaemonStatus {
   healthy: boolean;
+  version?: string;
   pid: number;
   total_tasks: number;
   active_tasks: number;

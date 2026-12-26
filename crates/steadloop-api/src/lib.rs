@@ -27,6 +27,8 @@ pub struct ApiState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub healthy: bool,
+    #[serde(default)]
+    pub version: String,
     pub pid: u32,
     pub total_tasks: usize,
     pub active_tasks: usize,
@@ -182,6 +184,7 @@ async fn handle_status(
         .count();
     Ok(Json(DaemonStatus {
         healthy: true,
+        version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
         total_tasks: tasks.len(),
         active_tasks,
@@ -411,10 +414,13 @@ async fn handle_task_events(
     }
 
     let latest_task = state.engine.storage.get_task(&tid).map_err(map_err)?;
-    let last_seq = events
-        .last()
-        .map(|e| e.seq)
-        .unwrap_or_else(|| state.engine.storage.latest_event_seq(&tid).unwrap_or(after_seq));
+    let last_seq = events.last().map(|e| e.seq).unwrap_or_else(|| {
+        state
+            .engine
+            .storage
+            .latest_event_seq(&tid)
+            .unwrap_or(after_seq)
+    });
     let live_session = state.engine.get_live_session(&tid).await;
 
     Ok(Json(TaskEventsResponse {
@@ -764,7 +770,10 @@ mod tests {
         let logs = client.task_logs(task.id.as_str(), 0).await.unwrap();
         assert!(logs.running);
 
-        let events_resp = client.task_events(task.id.as_str(), 0, 50, 0).await.unwrap();
+        let events_resp = client
+            .task_events(task.id.as_str(), 0, 50, 0)
+            .await
+            .unwrap();
         assert!(events_resp.events.is_empty());
         assert!(events_resp.running);
         assert_eq!(events_resp.last_seq, 0);

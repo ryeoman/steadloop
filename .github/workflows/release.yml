@@ -91,6 +91,13 @@ jobs:
       - name: Install GUI dependencies
         run: npm --prefix crates/steadloop-gui ci
 
+      - name: Build steadloop daemon sidecar
+        shell: bash
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --bin steadloop
+          mkdir -p crates/steadloop-gui/src-tauri/binaries
+          cp "target/${{ matrix.target }}/release/steadloop" "crates/steadloop-gui/src-tauri/binaries/steadloop-${{ matrix.target }}"
+
       - name: Build Tauri desktop bundle
         run: npm --prefix crates/steadloop-gui run tauri build -- --target ${{ matrix.target }}
 

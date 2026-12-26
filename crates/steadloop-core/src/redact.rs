@@ -3,14 +3,7 @@
 pub fn redact_secrets(input: &str) -> String {
     let mut out = redact_pem_blocks(input);
     out = redact_bearer_tokens(&out);
-    for prefix in [
-        "sk-ant-",
-        "sk-",
-        "AIza",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-    ] {
+    for prefix in ["sk-ant-", "sk-", "AIza", "ghp_", "gho_", "github_pat_"] {
         out = redact_prefixed_token(&out, prefix);
     }
     out
@@ -73,7 +66,9 @@ fn redact_bearer_tokens(input: &str) -> String {
         let after = &rest[idx + prefix_len..];
         let tok_len = after
             .bytes()
-            .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b'}'))
+            .take_while(|b| {
+                !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b'}')
+            })
             .count();
         if tok_len > 0 {
             result.push_str("[REDACTED]");
@@ -114,8 +109,7 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    h.windows(n.len())
-        .position(|w| w.eq_ignore_ascii_case(n))
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 #[cfg(test)]

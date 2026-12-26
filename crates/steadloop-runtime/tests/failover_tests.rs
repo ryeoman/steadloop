@@ -394,7 +394,11 @@ async fn session_events_persist_across_failover_and_redact_secrets() {
         &e.kind,
         AgentEventKind::HandoffTriggered { from_provider, .. } if *from_provider == ProviderId::ClaudeCode
     )));
-    assert!(events.iter().any(|e| e.attempt_number == 2 && e.provider == ProviderId::Antigravity));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.attempt_number == 2 && e.provider == ProviderId::Antigravity)
+    );
 
     // Executions recorded with provider_session_id and finished_at
     let execs = engine.storage.list_executions(Some(&t.id)).unwrap();

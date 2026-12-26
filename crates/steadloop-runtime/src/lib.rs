@@ -495,7 +495,10 @@ impl RuntimeEngine {
                         provider_session_id: None,
                         pid: None,
                         phase: SessionPhase::Initializing,
-                        current_activity: format!("Starting {} ({})", decision.provider, model_label),
+                        current_activity: format!(
+                            "Starting {} ({})",
+                            decision.provider, model_label
+                        ),
                         started_at,
                         last_event_at: started_at,
                         tool_calls_count: 0,
