@@ -1,4 +1,7 @@
 use chrono::Utc;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 use steadloop_core::{
     Checkpoint, CheckpointId, ExecutionId, ExecutionRecord, ExecutionStatus, FailureKind,
     ProviderHealthRecord, ProviderId, ProviderState, Result, SteadloopConfig, SteadloopError,
@@ -8,9 +11,6 @@ use steadloop_providers::{AgentProvider, ExecutionRequest};
 use steadloop_router::TaskRouter;
 use steadloop_storage::Storage;
 use steadloop_worktree::WorktreeManager;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::watch;
 
 pub struct RuntimeEngine {
@@ -20,6 +20,7 @@ pub struct RuntimeEngine {
     pub router: TaskRouter,
     providers: HashMap<ProviderId, Arc<dyn AgentProvider>>,
     worker_id: String,
+    worktree_lock: tokio::sync::Mutex<()>,
 }
 
 impl RuntimeEngine {
@@ -32,13 +33,15 @@ impl RuntimeEngine {
         for p in providers {
             map.insert(p.id(), p);
         }
+        let router = TaskRouter::with_models(config.models.clone());
         Self {
             config,
             storage,
             worktrees: WorktreeManager::new(),
-            router: TaskRouter::new(),
+            router,
             providers: map,
             worker_id: format!("steadloopd-{}", std::process::id()),
+            worktree_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -48,13 +51,12 @@ impl RuntimeEngine {
             let mut fresh = provider.health().await;
             if let Some(existing) = self.storage.get_provider_health(pid)? {
                 fresh.manually_disabled = existing.manually_disabled;
-                if existing.state == ProviderState::RateLimited {
-                    if let Some(until) = existing.cooldown_until {
-                        if until > Utc::now() {
-                            fresh.state = ProviderState::RateLimited;
-                            fresh.cooldown_until = Some(until);
-                        }
-                    }
+                if existing.state == ProviderState::RateLimited
+                    && let Some(until) = existing.cooldown_until
+                    && until > Utc::now()
+                {
+                    fresh.state = ProviderState::RateLimited;
+                    fresh.cooldown_until = Some(until);
                 }
             }
             self.storage.upsert_provider_health(&fresh)?;
@@ -118,54 +120,54 @@ impl RuntimeEngine {
 
         for task in orphans {
             self.storage.clear_lease_force(&task.id)?;
-            if let Some(ref wt_path) = task.worktree_path {
-                if wt_path.exists() {
-                    let snap = self.worktrees.inspect_worktree(wt_path)?;
-                    let cp = Checkpoint {
-                        id: CheckpointId::new(),
-                        task_id: task.id.clone(),
-                        attempt_number: task.attempt_count,
-                        previous_provider: task.assigned_provider.clone(),
-                        previous_model: task.assigned_model.clone(),
-                        worktree_path: snap.worktree_path,
-                        branch_name: snap.branch_name,
-                        base_commit_sha: snap.base_commit_sha,
-                        git_status: snap.status_porcelain,
-                        changed_files: snap.changed_files,
-                        diff_stat: snap.diff_stat,
-                        diff_excerpt: snap.diff_excerpt,
-                        completed_summary: "Recovered partial work after daemon interruption."
-                            .to_string(),
-                        remaining_work: "Inspect worktree diff and continue remaining work."
-                            .to_string(),
-                        failure_kind: Some(FailureKind::CliCrash),
-                        error_summary: Some("daemon restarted while task was in flight".into()),
-                        created_at: Utc::now(),
-                    };
-                    self.storage.save_checkpoint(&cp)?;
-                    if task.state == TaskState::Running {
-                        let _ = self.storage.transition_task(
-                            &task.id,
-                            TaskState::Checkpointing,
-                            None,
-                            None,
-                            Some("daemon crash recovery"),
-                            false,
-                            false,
-                        )?;
-                    }
-                    let updated = self.storage.transition_task(
+            if let Some(ref wt_path) = task.worktree_path
+                && wt_path.exists()
+            {
+                let snap = self.worktrees.inspect_worktree(wt_path)?;
+                let cp = Checkpoint {
+                    id: CheckpointId::new(),
+                    task_id: task.id.clone(),
+                    attempt_number: task.attempt_count,
+                    previous_provider: task.assigned_provider.clone(),
+                    previous_model: task.assigned_model.clone(),
+                    worktree_path: snap.worktree_path,
+                    branch_name: snap.branch_name,
+                    base_commit_sha: snap.base_commit_sha,
+                    git_status: snap.status_porcelain,
+                    changed_files: snap.changed_files,
+                    diff_stat: snap.diff_stat,
+                    diff_excerpt: snap.diff_excerpt,
+                    completed_summary: "Recovered partial work after daemon interruption."
+                        .to_string(),
+                    remaining_work: "Inspect worktree diff and continue remaining work."
+                        .to_string(),
+                    failure_kind: Some(FailureKind::CliCrash),
+                    error_summary: Some("daemon restarted while task was in flight".into()),
+                    created_at: Utc::now(),
+                };
+                self.storage.save_checkpoint(&cp)?;
+                if task.state == TaskState::Running {
+                    let _ = self.storage.transition_task(
                         &task.id,
-                        TaskState::Handoff,
+                        TaskState::Checkpointing,
                         None,
                         None,
-                        Some("recovered on startup"),
+                        Some("daemon crash recovery"),
                         false,
-                        true,
+                        false,
                     )?;
-                    reconciled.push(updated);
-                    continue;
                 }
+                let updated = self.storage.transition_task(
+                    &task.id,
+                    TaskState::Handoff,
+                    None,
+                    None,
+                    Some("recovered on startup"),
+                    false,
+                    true,
+                )?;
+                reconciled.push(updated);
+                continue;
             }
 
             let updated = self.storage.transition_task(
@@ -185,6 +187,40 @@ impl RuntimeEngine {
 
     pub async fn run_task_to_settlement(&self, task_id: &TaskId) -> Result<TaskRecord> {
         self.run_task_with_depth(task_id, 0).await
+    }
+
+    /// Dispatches all `PENDING` and `HANDOFF` tasks concurrently across isolated Git worktrees,
+    /// bounded by `max_concurrency`.
+    pub async fn run_pending_parallel(
+        self: &Arc<Self>,
+        max_concurrency: usize,
+    ) -> Result<Vec<TaskRecord>> {
+        let mut tasks = self.storage.list_tasks(Some(TaskState::Pending))?;
+        tasks.extend(self.storage.list_tasks(Some(TaskState::Handoff))?);
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+        let mut set = tokio::task::JoinSet::new();
+
+        for task in tasks {
+            let engine = Arc::clone(self);
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| SteadloopError::Provider(format!("semaphore closed: {e}")))?;
+            set.spawn(async move {
+                let _permit = permit;
+                engine.run_task_to_settlement(&task.id).await
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            let res =
+                joined.map_err(|e| SteadloopError::Provider(format!("task panicked: {e}")))??;
+            results.push(res);
+        }
+        Ok(results)
     }
 
     pub async fn run_task_with_depth(
@@ -212,11 +248,7 @@ impl RuntimeEngine {
         res
     }
 
-    async fn execute_loop(
-        &self,
-        task_id: &TaskId,
-        delegation_depth: u32,
-    ) -> Result<TaskRecord> {
+    async fn execute_loop(&self, task_id: &TaskId, delegation_depth: u32) -> Result<TaskRecord> {
         let mut excluded: Vec<ProviderId> = Vec::new();
         let mut transient_retries_on_current: u32 = 0;
 
@@ -237,11 +269,14 @@ impl RuntimeEngine {
                 );
             }
 
-            let wt_info = self.worktrees.ensure_task_worktree(
-                &task.repo_path,
-                &task.id,
-                task.base_branch.as_deref(),
-            )?;
+            let wt_info = {
+                let _wt_guard = self.worktree_lock.lock().await;
+                self.worktrees.ensure_task_worktree(
+                    &task.repo_path,
+                    &task.id,
+                    task.base_branch.as_deref(),
+                )?
+            };
             if task.worktree_path.is_none() {
                 self.storage.set_task_worktree(
                     &task.id,
@@ -278,17 +313,17 @@ impl RuntimeEngine {
                 task_id,
                 TaskState::Assigned,
                 Some(&decision.provider),
-                Some(&decision.model),
+                decision.model.as_deref(),
                 None,
                 false,
                 false,
             )?;
 
-            let _task = self.storage.transition_task(
+            let task = self.storage.transition_task(
                 task_id,
                 TaskState::Running,
                 Some(&decision.provider),
-                Some(&decision.model),
+                decision.model.as_deref(),
                 None,
                 true,
                 false,
@@ -304,7 +339,7 @@ impl RuntimeEngine {
                 task_id: task.id.clone(),
                 execution_id: exec_id.clone(),
                 role: task.role,
-                model: Some(decision.model.clone()),
+                model: decision.model.clone(),
                 effort: task.effort,
                 prompt,
                 worktree_path: wt_info.worktree_path.clone(),
@@ -465,7 +500,8 @@ impl RuntimeEngine {
             FailureKind::RateLimit => {
                 h.state = ProviderState::RateLimited;
                 h.cooldown_until = Some(
-                    Utc::now() + chrono::Duration::seconds(self.config.rate_limit_cooldown_secs as i64),
+                    Utc::now()
+                        + chrono::Duration::seconds(self.config.rate_limit_cooldown_secs as i64),
                 );
             }
             FailureKind::AuthError => {

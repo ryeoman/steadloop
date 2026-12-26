@@ -1,20 +1,24 @@
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
 use steadloop_core::{
-    AgentRole, EffortLevel, ProviderId, ProviderState, RoutingPolicy,
-    SteadloopConfig, SteadloopError, TaskComplexity, TaskSpec, TaskState,
+    AgentRole, EffortLevel, ProviderId, ProviderState, RoutingPolicy, SteadloopConfig,
+    SteadloopError, TaskComplexity, TaskSpec, TaskState,
 };
 use steadloop_providers::{AgentProvider, MockBehavior, MockProvider};
 use steadloop_runtime::RuntimeEngine;
 use steadloop_storage::Storage;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Arc;
 use tempfile::TempDir;
 
 fn init_git_repo() -> TempDir {
     let dir = TempDir::new().unwrap();
     let p = dir.path();
     let run = |args: &[&str]| {
-        let out = Command::new("git").current_dir(p).args(args).output().unwrap();
+        let out = Command::new("git")
+            .current_dir(p)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {:?} failed", args);
     };
     run(&["init", "-b", "main"]);
@@ -26,10 +30,7 @@ fn init_git_repo() -> TempDir {
     dir
 }
 
-fn setup_engine(
-    home: &TempDir,
-    providers: Vec<Arc<dyn AgentProvider>>,
-) -> RuntimeEngine {
+fn setup_engine(home: &TempDir, providers: Vec<Arc<dyn AgentProvider>>) -> RuntimeEngine {
     let cfg = SteadloopConfig::for_home(home.path());
     let storage = Storage::open(&cfg.db_path).unwrap();
     RuntimeEngine::new(cfg, storage, providers)
@@ -140,9 +141,18 @@ async fn mid_task_failover_claude_to_antigravity_preserves_partial_work() {
     assert_eq!(done.handoff_count, 1);
 
     let wt = done.worktree_path.as_ref().unwrap();
-    assert!(wt.join("part1.txt").exists(), "partial work from Claude must be preserved");
-    assert!(wt.join("part2.txt").exists(), "remaining work from Antigravity must exist");
-    assert!(!repo.path().join("part1.txt").exists(), "base branch must not be auto-merged");
+    assert!(
+        wt.join("part1.txt").exists(),
+        "partial work from Claude must be preserved"
+    );
+    assert!(
+        wt.join("part2.txt").exists(),
+        "remaining work from Antigravity must exist"
+    );
+    assert!(
+        !repo.path().join("part1.txt").exists(),
+        "base branch must not be auto-merged"
+    );
 
     let agy_prompts = agy.seen_prompts();
     assert_eq!(agy_prompts.len(), 1);
@@ -211,7 +221,10 @@ async fn startup_recovery_and_recursion_guard() {
         .run_task_with_depth(&t_rec.id, engine.config.max_delegation_depth)
         .await
         .unwrap_err();
-    assert!(matches!(rec_err, SteadloopError::RecursionLimitExceeded { .. }));
+    assert!(matches!(
+        rec_err,
+        SteadloopError::RecursionLimitExceeded { .. }
+    ));
 
     // Simulate crashed RUNNING task with partial edit in worktree
     let t = engine
@@ -257,8 +270,48 @@ async fn startup_recovery_and_recursion_guard() {
     assert_eq!(recovered[0].state, TaskState::Handoff);
 
     let cp = engine.storage.latest_checkpoint(&t.id).unwrap().unwrap();
-    assert!(cp.changed_files.contains(&PathBuf::from("crash_partial.txt")));
+    assert!(
+        cp.changed_files
+            .contains(&PathBuf::from("crash_partial.txt"))
+    );
 
     let settled = engine.run_task_to_settlement(&t.id).await.unwrap();
     assert_eq!(settled.state, TaskState::ReviewRequired);
+}
+
+#[tokio::test]
+async fn parallel_multi_worktree_execution() {
+    let home = TempDir::new().unwrap();
+    let repo = init_git_repo();
+
+    let claude = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+    let agy = Arc::new(MockProvider::new(ProviderId::Antigravity));
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        claude.push_behavior(MockBehavior::Succeed {
+            output: format!("wrote {file}"),
+            files_to_write: vec![(file.into(), format!("content of {file}\n"))],
+        });
+    }
+
+    let engine = Arc::new(setup_engine(&home, vec![claude, agy]));
+    engine.refresh_provider_health().await.unwrap();
+
+    for name in ["Task A", "Task B", "Task C"] {
+        let mut spec = make_spec(&repo, RoutingPolicy::PreferClaude, None);
+        spec.title = name.into();
+        engine.submit_task(&spec).unwrap();
+    }
+
+    let settled = engine.run_pending_parallel(3).await.unwrap();
+    assert_eq!(settled.len(), 3);
+    for t in &settled {
+        assert_eq!(t.state, TaskState::ReviewRequired);
+        let wt = t.worktree_path.as_ref().unwrap();
+        assert!(wt.exists());
+    }
+
+    // Main repo remains completely untouched
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        assert!(!repo.path().join(file).exists());
+    }
 }
