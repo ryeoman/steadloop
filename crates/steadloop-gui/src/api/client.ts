@@ -1,0 +1,59 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  Checkpoint,
+  DaemonStatus,
+  EnsureDaemonResult,
+  ExecutionRecord,
+  GitDirInfo,
+  ProjectRecord,
+  ProviderHealthRecord,
+  TaskDetailResponse,
+  TaskLogsResponse,
+  TaskRecord,
+  TaskSpec,
+  WorktreeDiff,
+} from "../types/steadloop";
+
+export const api = {
+  ensureDaemonRunning: () =>
+    invoke<EnsureDaemonResult>("ensure_daemon_running"),
+  getDaemonStatus: () => invoke<DaemonStatus>("get_daemon_status"),
+
+  listProjects: () => invoke<ProjectRecord[]>("list_projects"),
+  addProject: (name: string, repoPath: string, defaultBranch: string | null) =>
+    invoke<ProjectRecord>("add_project", {
+      name,
+      repoPath,
+      defaultBranch,
+    }),
+  removeProject: (id: string) => invoke<boolean>("remove_project", { id }),
+
+  pickDirectory: () => invoke<string | null>("pick_directory"),
+  inspectGitDir: (path: string) =>
+    invoke<GitDirInfo>("inspect_git_dir", { path }),
+
+  listTasks: () => invoke<TaskRecord[]>("list_tasks"),
+  getTaskDetail: (id: string) =>
+    invoke<TaskDetailResponse>("get_task_detail", { id }),
+  getTaskCheckpoints: (id: string) =>
+    invoke<Checkpoint[]>("get_task_checkpoints", { id }),
+  getTaskDiff: (id: string) => invoke<WorktreeDiff>("get_task_diff", { id }),
+  getTaskLogs: (id: string, offset: number) =>
+    invoke<TaskLogsResponse>("get_task_logs", { id, offset }),
+
+  submitTask: (spec: TaskSpec) => invoke<TaskRecord>("submit_task", { spec }),
+  resumeTask: (id: string) => invoke<TaskRecord>("resume_task", { id }),
+  cancelTask: (id: string) => invoke<TaskRecord>("cancel_task", { id }),
+  approveTask: (id: string) => invoke<TaskRecord>("approve_task", { id }),
+  requestChanges: (id: string, feedback: string) =>
+    invoke<TaskRecord>("request_changes", { id, feedback }),
+
+  listProviders: () => invoke<ProviderHealthRecord[]>("list_providers"),
+  enableProvider: (id: string) => invoke<void>("enable_provider", { id }),
+  disableProvider: (id: string) => invoke<void>("disable_provider", { id }),
+
+  listExecutions: (taskId?: string) =>
+    invoke<ExecutionRecord[]>("list_executions", {
+      taskId: taskId ?? null,
+    }),
+};

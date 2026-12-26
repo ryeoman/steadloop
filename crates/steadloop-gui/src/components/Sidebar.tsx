@@ -1,0 +1,422 @@
+import {
+  Activity,
+  FolderGit2,
+  FolderPlus,
+  Layers,
+  Monitor,
+  Moon,
+  Plus,
+  RefreshCw,
+  Sun,
+  Trash2,
+} from "lucide-react";
+import type {
+  EnsureDaemonResult,
+  ProjectRecord,
+  ProviderHealthRecord,
+  TaskRecord,
+  ThemeMode,
+} from "../types/steadloop";
+
+interface SidebarProps {
+  daemonOnline: boolean;
+  daemonChecking: boolean;
+  daemonInfo: EnsureDaemonResult | null;
+  projects: ProjectRecord[];
+  tasks: TaskRecord[];
+  providers: ProviderHealthRecord[];
+  selectedProjectPath: string | null;
+  theme: ThemeMode;
+  onSelectProject: (repoPath: string | null) => void;
+  onAddFolder: () => void;
+  onRemoveProject: (id: string) => void;
+  onNewTask: () => void;
+  onReconnectDaemon: () => void;
+  onOpenProviders: () => void;
+  onCycleTheme: () => void;
+}
+
+function providerDotColor(p: ProviderHealthRecord): string {
+  if (p.manually_disabled) return "var(--text-muted)";
+  if (p.state === "AVAILABLE") return "var(--green)";
+  if (p.state === "RATE_LIMITED" || p.state === "DEGRADED") return "var(--amber)";
+  return "var(--red)";
+}
+
+export function Sidebar({
+  daemonOnline,
+  daemonChecking,
+  daemonInfo,
+  projects,
+  tasks,
+  providers,
+  selectedProjectPath,
+  theme,
+  onSelectProject,
+  onAddFolder,
+  onRemoveProject,
+  onNewTask,
+  onReconnectDaemon,
+  onOpenProviders,
+  onCycleTheme,
+}: SidebarProps) {
+  const countForProject = (repoPath: string) =>
+    tasks.filter((t) => t.repo_path === repoPath).length;
+
+  const ThemeIcon =
+    theme === "dark" ? Moon : theme === "light" ? Sun : Monitor;
+
+  return (
+    <aside
+      style={{
+        background: "var(--bg-sidebar)",
+        borderRight: "1px solid var(--border-subtle)",
+        display: "flex",
+        flexDirection: "column",
+        height: "100%",
+        overflow: "hidden",
+      }}
+    >
+      {/* Brand & Daemon Pill */}
+      <div
+        style={{
+          padding: "16px 14px 12px",
+          borderBottom: "1px solid var(--border-subtle)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginBottom: "12px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <div
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: 6,
+                background: "var(--accent-soft)",
+                border: "1px solid rgba(56,189,248,0.3)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                color: "var(--accent-text)",
+              }}
+            >
+              <Layers size={14} />
+            </div>
+            <span style={{ fontWeight: 700, fontSize: 14, letterSpacing: "-0.01em" }}>
+              Steadloop
+            </span>
+          </div>
+
+          <button
+            onClick={onReconnectDaemon}
+            title={
+              daemonInfo?.message ??
+              (daemonOnline ? "Daemon online (click to refresh)" : "Daemon offline (click to start)")
+            }
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              padding: "3px 8px",
+              borderRadius: 999,
+              border: "1px solid var(--border-default)",
+              background: "var(--bg-panel)",
+              fontSize: 11,
+              fontWeight: 600,
+              color: daemonOnline ? "var(--green)" : "var(--amber)",
+            }}
+          >
+            {daemonChecking ? (
+              <RefreshCw size={10} className="pulse-dot" />
+            ) : (
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: "50%",
+                  background: daemonOnline ? "var(--green)" : "var(--amber)",
+                }}
+              />
+            )}
+            {daemonChecking ? "Starting" : daemonOnline ? "Online" : "Offline"}
+          </button>
+        </div>
+
+        {!daemonOnline && daemonInfo?.message && (
+          <div
+            style={{
+              background: "var(--amber-soft)",
+              border: "1px solid rgba(245, 158, 11, 0.3)",
+              borderRadius: 7,
+              padding: "7px 9px",
+              fontSize: 11,
+              color: "var(--text-primary)",
+              marginBottom: 10,
+            }}
+          >
+            {daemonInfo.message}
+          </div>
+        )}
+
+        <button
+          className="btn btn-primary"
+          onClick={onNewTask}
+          style={{ width: "100%", padding: "8px 12px", fontSize: 12.5 }}
+        >
+          <Plus size={14} />
+          <span>New Task</span>
+          <span style={{ opacity: 0.75, fontSize: 11, marginLeft: "auto" }}>⌘N</span>
+        </button>
+      </div>
+
+      {/* Projects */}
+      <div style={{ flex: 1, overflowY: "auto", padding: "12px 10px" }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "0 6px 6px",
+            fontSize: 10.5,
+            fontWeight: 700,
+            textTransform: "uppercase",
+            letterSpacing: "0.06em",
+            color: "var(--text-muted)",
+          }}
+        >
+          <span>Projects</span>
+          <button
+            onClick={onAddFolder}
+            title="Add project folder"
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "var(--text-secondary)",
+              padding: 2,
+              display: "flex",
+            }}
+          >
+            <FolderPlus size={13} />
+          </button>
+        </div>
+
+        <button
+          onClick={() => onSelectProject(null)}
+          style={{
+            width: "100%",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "7px 8px",
+            borderRadius: 7,
+            border: "none",
+            background:
+              selectedProjectPath === null ? "var(--bg-surface-active)" : "transparent",
+            color:
+              selectedProjectPath === null ? "var(--text-primary)" : "var(--text-secondary)",
+            fontWeight: selectedProjectPath === null ? 600 : 500,
+            marginBottom: 2,
+            textAlign: "left",
+          }}
+        >
+          <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
+            <Layers size={13} />
+            All Projects
+          </span>
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{tasks.length}</span>
+        </button>
+
+        {projects.map((p) => {
+          const active = selectedProjectPath === p.repo_path;
+          return (
+            <div
+              key={p.id}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 4,
+                borderRadius: 7,
+                background: active ? "var(--bg-surface-active)" : "transparent",
+                marginBottom: 2,
+              }}
+            >
+              <button
+                onClick={() => onSelectProject(p.repo_path)}
+                title={p.repo_path}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "7px 8px",
+                  border: "none",
+                  background: "transparent",
+                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                  fontWeight: active ? 600 : 500,
+                  textAlign: "left",
+                }}
+              >
+                <span
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 7,
+                    minWidth: 0,
+                    overflow: "hidden",
+                  }}
+                >
+                  <FolderGit2 size={13} style={{ flexShrink: 0 }} />
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {p.name}
+                  </span>
+                </span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)", marginLeft: 6 }}>
+                  {countForProject(p.repo_path)}
+                </span>
+              </button>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemoveProject(p.id);
+                }}
+                title="Remove project"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--text-muted)",
+                  padding: "6px 6px 6px 0",
+                  display: "flex",
+                  opacity: 0.7,
+                }}
+              >
+                <Trash2 size={11} />
+              </button>
+            </div>
+          );
+        })}
+
+        <button
+          onClick={onAddFolder}
+          style={{
+            width: "100%",
+            display: "flex",
+            alignItems: "center",
+            gap: 7,
+            padding: "7px 8px",
+            marginTop: 4,
+            borderRadius: 7,
+            border: "1px dashed var(--border-default)",
+            background: "transparent",
+            color: "var(--text-muted)",
+            fontSize: 12,
+          }}
+        >
+          <FolderPlus size={13} />
+          Add Folder…
+        </button>
+      </div>
+
+      {/* Bottom Providers & Theme */}
+      <div
+        style={{
+          borderTop: "1px solid var(--border-subtle)",
+          padding: "10px 12px 12px",
+          background: "var(--bg-sidebar)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginBottom: 8,
+          }}
+        >
+          <button
+            onClick={onOpenProviders}
+            style={{
+              background: "transparent",
+              border: "none",
+              padding: 0,
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              fontSize: 10.5,
+              fontWeight: 700,
+              textTransform: "uppercase",
+              letterSpacing: "0.06em",
+              color: "var(--text-muted)",
+            }}
+          >
+            <Activity size={11} />
+            Providers & History
+          </button>
+          <button
+            onClick={onCycleTheme}
+            title={`Theme: ${theme}`}
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+              borderRadius: 6,
+              padding: "3px 6px",
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+              fontSize: 10.5,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <ThemeIcon size={11} />
+            <span style={{ textTransform: "capitalize" }}>{theme}</span>
+          </button>
+        </div>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {providers.map((p) => (
+            <button
+              key={p.provider}
+              onClick={onOpenProviders}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                padding: "4px 8px",
+                borderRadius: 6,
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-panel)",
+                fontSize: 11.5,
+                color: p.manually_disabled
+                  ? "var(--text-muted)"
+                  : "var(--text-primary)",
+                textDecoration: p.manually_disabled ? "line-through" : "none",
+              }}
+            >
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: providerDotColor(p),
+                }}
+              />
+              {p.provider}
+            </button>
+          ))}
+        </div>
+      </div>
+    </aside>
+  );
+}
