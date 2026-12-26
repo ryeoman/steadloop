@@ -156,6 +156,8 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            archived_at: None,
+            provider_lineage: vec![],
         }
     }
 

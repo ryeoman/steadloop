@@ -159,6 +159,13 @@ impl Storage {
         )?;
         Self::ensure_column(&conn, "executions", "provider_session_id", "TEXT")?;
         Self::ensure_column(&conn, "executions", "pid", "INTEGER")?;
+        Self::ensure_column(&conn, "tasks", "archived_at", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "tasks",
+            "provider_lineage_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         Ok(())
     }
 
@@ -231,6 +238,8 @@ impl Storage {
             last_error: None,
             created_at: now,
             updated_at: now,
+            archived_at: None,
+            provider_lineage: Vec::new(),
         };
 
         let tx = conn
@@ -416,11 +425,19 @@ impl Storage {
             .map(str::to_string)
             .or_else(|| current.assigned_model.clone());
         let next_error = last_error.map(str::to_string);
+        let mut next_lineage = current.provider_lineage.clone();
+        if let Some(p) = provider
+            && next_lineage.last() != Some(p)
+        {
+            next_lineage.push(p.clone());
+        }
+        let next_lineage_json = serde_json::to_string(&next_lineage).unwrap();
 
         tx.execute(
             "UPDATE tasks SET state = ?1, assigned_provider = ?2, assigned_model = ?3,
-             attempt_count = ?4, handoff_count = ?5, last_error = ?6, updated_at = ?7
-             WHERE id = ?8",
+             attempt_count = ?4, handoff_count = ?5, last_error = ?6, updated_at = ?7,
+             provider_lineage_json = ?8
+             WHERE id = ?9",
             params![
                 serde_json::to_string(&next).unwrap(),
                 next_provider,
@@ -428,6 +445,56 @@ impl Storage {
                 next_attempt,
                 next_handoff,
                 next_error,
+                now.to_rfc3339(),
+                next_lineage_json,
+                id.as_str(),
+            ],
+        )
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+
+        let updated = tx
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                Self::row_to_task,
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(updated)
+    }
+
+    pub fn set_task_archived(
+        &self,
+        id: &TaskId,
+        archived_at: Option<DateTime<Utc>>,
+    ) -> Result<TaskRecord> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let current: TaskRecord = tx
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id.as_str()],
+                Self::row_to_task,
+            )
+            .optional()
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?
+            .ok_or_else(|| SteadloopError::NotFound(format!("task {id}")))?;
+
+        if archived_at.is_some() && !current.state.is_terminal() {
+            return Err(SteadloopError::Conflict(format!(
+                "only terminal tasks can be archived (current state: {})",
+                current.state
+            )));
+        }
+
+        let now = Utc::now();
+        tx.execute(
+            "UPDATE tasks SET archived_at = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                archived_at.map(|dt| dt.to_rfc3339()),
                 now.to_rfc3339(),
                 id.as_str(),
             ],
@@ -921,6 +988,10 @@ impl Storage {
         let acc_s: String = row.get("acceptance_criteria")?;
         let created_s: String = row.get("created_at")?;
         let updated_s: String = row.get("updated_at")?;
+        let archived_s: Option<String> = row.get("archived_at").unwrap_or(None);
+        let lineage_s: String = row
+            .get("provider_lineage_json")
+            .unwrap_or_else(|_| "[]".to_string());
 
         Ok(TaskRecord {
             id: TaskId::from_string(id),
@@ -947,6 +1018,8 @@ impl Storage {
             last_error: row.get("last_error")?,
             created_at: parse_dt(&created_s),
             updated_at: parse_dt(&updated_s),
+            archived_at: archived_s.map(|s| parse_dt(&s)),
+            provider_lineage: serde_json::from_str(&lineage_s).unwrap_or_default(),
         })
     }
 
@@ -1238,5 +1311,94 @@ mod tests {
         let after_interrupt = store.list_executions(Some(&t.id)).unwrap();
         assert_eq!(after_interrupt[0].status, ExecutionStatus::Failed);
         assert!(after_interrupt[0].finished_at.is_some());
+    }
+
+    #[test]
+    fn provider_lineage_and_task_archiving() {
+        let store = Storage::open_in_memory().unwrap();
+        let t = store
+            .create_task(&TaskSpec {
+                title: "Lineage & archive".into(),
+                prompt: "Test".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+            })
+            .unwrap();
+        assert!(t.archived_at.is_none());
+        assert!(t.provider_lineage.is_empty());
+
+        store
+            .transition_task(
+                &t.id,
+                TaskState::Assigned,
+                Some(&ProviderId::ClaudeCode),
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        let running = store
+            .transition_task(
+                &t.id,
+                TaskState::Running,
+                Some(&ProviderId::ClaudeCode),
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(running.provider_lineage, vec![ProviderId::ClaudeCode]);
+
+        // Archiving non-terminal task fails with Conflict
+        let archive_err = store.set_task_archived(&t.id, Some(Utc::now())).unwrap_err();
+        assert!(matches!(archive_err, SteadloopError::Conflict(_)));
+
+        // Handoff to Antigravity appends to provider_lineage
+        store
+            .transition_task(
+                &t.id,
+                TaskState::Checkpointing,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        store
+            .transition_task(&t.id, TaskState::Handoff, None, None, None, false, true)
+            .unwrap();
+        let reassigned = store
+            .transition_task(
+                &t.id,
+                TaskState::Assigned,
+                Some(&ProviderId::Antigravity),
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            reassigned.provider_lineage,
+            vec![ProviderId::ClaudeCode, ProviderId::Antigravity]
+        );
+
+        // Terminal task can be archived and unarchived
+        store
+            .transition_task(&t.id, TaskState::Failed, None, None, None, false, false)
+            .unwrap();
+        let archived = store.set_task_archived(&t.id, Some(Utc::now())).unwrap();
+        assert!(archived.archived_at.is_some());
+        let unarchived = store.set_task_archived(&t.id, None).unwrap();
+        assert!(unarchived.archived_at.is_none());
     }
 }

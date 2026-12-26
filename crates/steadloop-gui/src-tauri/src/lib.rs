@@ -1,6 +1,8 @@
+mod canvas;
 mod daemon;
 mod git;
 
+use canvas::RepoSummary;
 use daemon::EnsureDaemonResult;
 use git::GitDirInfo;
 use std::collections::HashMap;
@@ -157,6 +159,55 @@ async fn approve_task(state: State<'_, GuiState>, id: String) -> Result<TaskReco
 }
 
 #[tauri::command]
+async fn archive_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
+    state.client.archive_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn unarchive_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
+    state.client.unarchive_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+fn get_repo_summary(path: String) -> RepoSummary {
+    canvas::get_repo_summary(&path)
+}
+
+async fn collect_allowed_paths(client: &ApiClient) -> Result<Vec<PathBuf>, String> {
+    let projects = client.list_projects().await.map_err(err_str)?;
+    let tasks = client.list_tasks().await.map_err(err_str)?;
+    let mut allowed: Vec<PathBuf> = projects.into_iter().map(|p| p.repo_path).collect();
+    for t in tasks {
+        allowed.push(t.repo_path);
+        if let Some(wt) = t.worktree_path {
+            allowed.push(wt);
+        }
+    }
+    Ok(allowed)
+}
+
+#[tauri::command]
+async fn open_in_terminal(state: State<'_, GuiState>, path: String) -> Result<(), String> {
+    let allowed = collect_allowed_paths(&state.client).await?;
+    let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
+    canvas::open_in_terminal(&safe)
+}
+
+#[tauri::command]
+async fn open_in_finder(state: State<'_, GuiState>, path: String) -> Result<(), String> {
+    let allowed = collect_allowed_paths(&state.client).await?;
+    let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
+    canvas::open_in_finder(&safe)
+}
+
+#[tauri::command]
+async fn open_in_editor(state: State<'_, GuiState>, path: String) -> Result<(), String> {
+    let allowed = collect_allowed_paths(&state.client).await?;
+    let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
+    canvas::open_in_editor(&safe)
+}
+
+#[tauri::command]
 async fn request_changes(
     state: State<'_, GuiState>,
     id: String,
@@ -272,6 +323,12 @@ pub fn run() {
             resume_task,
             cancel_task,
             approve_task,
+            archive_task,
+            unarchive_task,
+            get_repo_summary,
+            open_in_terminal,
+            open_in_finder,
+            open_in_editor,
             request_changes,
             follow_up_task,
             list_providers,

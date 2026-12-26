@@ -236,6 +236,10 @@ pub struct TaskRecord {
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub provider_lineage: Vec<ProviderId>,
 }
 
 fn default_attempt_number() -> u32 {

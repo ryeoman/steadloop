@@ -182,6 +182,8 @@ export interface TaskRecord {
   acceptance_criteria: string[];
   created_at: string;
   updated_at: string;
+  archived_at?: string | null;
+  provider_lineage?: string[];
 }
 
 export interface Checkpoint {

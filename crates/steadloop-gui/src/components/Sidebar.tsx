@@ -1,5 +1,7 @@
 import {
   Activity,
+  ChevronDown,
+  ChevronRight,
   FolderGit2,
   FolderPlus,
   Layers,
@@ -7,9 +9,12 @@ import {
   Moon,
   Plus,
   RefreshCw,
+  Search,
   Sun,
   Trash2,
+  X,
 } from "lucide-react";
+import { useState } from "react";
 import type {
   EnsureDaemonResult,
   ProjectRecord,
@@ -18,6 +23,7 @@ import type {
   ThemeMode,
   UpdateInfo,
 } from "../types/steadloop";
+import { isTaskActive } from "./TaskList";
 
 interface SidebarProps {
   daemonOnline: boolean;
@@ -27,6 +33,11 @@ interface SidebarProps {
   tasks: TaskRecord[];
   providers: ProviderHealthRecord[];
   selectedProjectPath: string | null;
+  selectedTaskId?: string | null;
+  showArchived?: boolean;
+  searchQuery?: string;
+  onChangeSearch?: (q: string) => void;
+  onSelectTask?: (taskId: string) => void;
   theme: ThemeMode;
   updateInfo: UpdateInfo | null;
   dismissedUpdateVersion: string | null;
@@ -56,6 +67,11 @@ export function Sidebar({
   tasks,
   providers,
   selectedProjectPath,
+  selectedTaskId,
+  showArchived = false,
+  searchQuery = "",
+  onChangeSearch,
+  onSelectTask,
   theme,
   updateInfo,
   dismissedUpdateVersion,
@@ -69,8 +85,12 @@ export function Sidebar({
   onCycleTheme,
   onOpenUpdates,
 }: SidebarProps) {
+  const [expandedRepos, setExpandedRepos] = useState<Record<string, boolean>>({});
+  const visibleTasks = tasks.filter((t) => showArchived || !t.archived_at);
   const countForProject = (repoPath: string) =>
-    tasks.filter((t) => t.repo_path === repoPath).length;
+    visibleTasks.filter((t) => t.repo_path === repoPath).length;
+  const toggleRepo = (repoPath: string) =>
+    setExpandedRepos((prev) => ({ ...prev, [repoPath]: !(prev[repoPath] ?? true) }));
 
   const ThemeIcon =
     theme === "dark" ? Moon : theme === "light" ? Sun : Monitor;
@@ -182,6 +202,55 @@ export function Sidebar({
           <span>New Task</span>
           <span style={{ opacity: 0.75, fontSize: 11, marginLeft: "auto" }}>⌘N</span>
         </button>
+
+        {onChangeSearch && (
+          <div style={{ position: "relative", marginTop: 8 }}>
+            <Search
+              size={12}
+              style={{
+                position: "absolute",
+                left: 8,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--text-muted)",
+              }}
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => onChangeSearch(e.target.value)}
+              placeholder="Search canvas..."
+              style={{
+                width: "100%",
+                padding: "5px 24px 5px 26px",
+                fontSize: 11.5,
+                borderRadius: 6,
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-input)",
+                color: "var(--text-primary)",
+              }}
+            />
+            {searchQuery && (
+              <button
+                onClick={() => onChangeSearch("")}
+                title="Clear search"
+                style={{
+                  position: "absolute",
+                  right: 5,
+                  top: "50%",
+                  transform: "translateY(-50%)",
+                  background: "transparent",
+                  border: "none",
+                  color: "var(--text-muted)",
+                  display: "flex",
+                  padding: 2,
+                }}
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Projects */}
@@ -243,76 +312,151 @@ export function Sidebar({
 
         {projects.map((p) => {
           const active = selectedProjectPath === p.repo_path;
+          const isExpanded = expandedRepos[p.repo_path] ?? true;
+          const projectTasks = visibleTasks.filter((t) => t.repo_path === p.repo_path);
           return (
-            <div
-              key={p.id}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 4,
-                borderRadius: 7,
-                background: active ? "var(--bg-surface-active)" : "transparent",
-                marginBottom: 2,
-              }}
-            >
-              <button
-                onClick={() => onSelectProject(p.repo_path)}
-                title={p.repo_path}
+            <div key={p.id} style={{ marginBottom: 4 }}>
+              <div
                 style={{
-                  flex: 1,
-                  minWidth: 0,
                   display: "flex",
                   alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "7px 8px",
-                  border: "none",
-                  background: "transparent",
-                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                  fontWeight: active ? 600 : 500,
-                  textAlign: "left",
+                  gap: 4,
+                  borderRadius: 7,
+                  background: active ? "var(--bg-surface-active)" : "transparent",
                 }}
               >
-                <span
+                {onSelectTask && (
+                  <button
+                    onClick={() => toggleRepo(p.repo_path)}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--text-muted)",
+                      padding: "6px 0 6px 5px",
+                      display: "flex",
+                    }}
+                    title={isExpanded ? "Collapse tasks" : "Expand tasks"}
+                  >
+                    {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  </button>
+                )}
+                <button
+                  onClick={() => onSelectProject(p.repo_path)}
+                  title={p.repo_path}
                   style={{
+                    flex: 1,
+                    minWidth: 0,
                     display: "flex",
                     alignItems: "center",
-                    gap: 7,
-                    minWidth: 0,
-                    overflow: "hidden",
+                    justifyContent: "space-between",
+                    padding: "7px 8px",
+                    border: "none",
+                    background: "transparent",
+                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                    fontWeight: active ? 600 : 500,
+                    textAlign: "left",
                   }}
                 >
-                  <FolderGit2 size={13} style={{ flexShrink: 0 }} />
                   <span
                     style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                      minWidth: 0,
                       overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
                     }}
                   >
-                    {p.name}
+                    <FolderGit2 size={13} style={{ flexShrink: 0 }} />
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {p.name}
+                    </span>
                   </span>
-                </span>
-                <span style={{ fontSize: 11, color: "var(--text-muted)", marginLeft: 6 }}>
-                  {countForProject(p.repo_path)}
-                </span>
-              </button>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRemoveProject(p.id);
-                }}
-                title="Remove project"
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--text-muted)",
-                  padding: "6px 6px 6px 0",
-                  display: "flex",
-                  opacity: 0.7,
-                }}
-              >
-                <Trash2 size={11} />
-              </button>
+                  <span style={{ fontSize: 11, color: "var(--text-muted)", marginLeft: 6 }}>
+                    {countForProject(p.repo_path)}
+                  </span>
+                </button>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemoveProject(p.id);
+                  }}
+                  title="Remove project"
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--text-muted)",
+                    padding: "6px 6px 6px 0",
+                    display: "flex",
+                    opacity: 0.7,
+                  }}
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+
+              {onSelectTask && isExpanded && projectTasks.length > 0 && (
+                <div style={{ paddingLeft: 18, marginTop: 2, display: "flex", flexDirection: "column", gap: 1 }}>
+                  {projectTasks.map((t) => {
+                    const tSelected = selectedTaskId === t.id;
+                    const tActive = isTaskActive(t.state);
+                    const dotColor =
+                      t.state === "REVIEW_REQUIRED" || t.state === "BLOCKED"
+                        ? "var(--amber)"
+                        : t.state === "RUNNING"
+                          ? "var(--accent-text)"
+                          : t.state === "COMPLETED"
+                            ? "var(--green)"
+                            : t.state === "FAILED"
+                              ? "var(--red)"
+                              : "var(--text-muted)";
+                    return (
+                      <button
+                        key={t.id}
+                        onClick={() => onSelectTask(t.id)}
+                        title={t.title}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          padding: "4px 7px",
+                          borderRadius: 5,
+                          border: "none",
+                          background: tSelected ? "var(--bg-surface-active)" : "transparent",
+                          color: tSelected ? "var(--text-primary)" : "var(--text-secondary)",
+                          fontSize: 11.5,
+                          textAlign: "left",
+                        }}
+                      >
+                        <span
+                          className={tActive ? "pulse-dot" : ""}
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: "50%",
+                            background: dotColor,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {t.title}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           );
         })}

@@ -35,8 +35,11 @@ type InspectorTab = "output" | "diff" | "checkpoints" | "prompt";
 
 interface TaskInspectorProps {
   task: TaskRecord | null;
+  initialTab?: InspectorTab;
   onTaskUpdated: () => void;
   onError: (msg: string) => void;
+  onArchiveToggle?: (task: TaskRecord) => void;
+  onCloneRetry?: (task: TaskRecord) => void;
 }
 
 function renderDiffLines(diffText: string) {
@@ -90,10 +93,13 @@ function renderDiffLines(diffText: string) {
 
 export function TaskInspector({
   task,
+  initialTab,
   onTaskUpdated,
   onError,
+  onArchiveToggle,
+  onCloneRetry,
 }: TaskInspectorProps) {
-  const [tab, setTab] = useState<InspectorTab>("output");
+  const [tab, setTab] = useState<InspectorTab>(initialTab ?? "output");
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [diff, setDiff] = useState<WorktreeDiff | null>(null);
@@ -106,6 +112,12 @@ export function TaskInspector({
   const [actionBusy, setActionBusy] = useState(false);
 
   const activeTaskId = task?.id ?? null;
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [activeTaskId, initialTab]);
 
   // Reset per-task state when switching tasks
   useEffect(() => {
@@ -413,6 +425,33 @@ export function TaskInspector({
                 <CheckCircle2 size={13} />
                 Approve & Complete
               </button>
+            )}
+
+            {(currentTask.state === "COMPLETED" ||
+              currentTask.state === "FAILED" ||
+              currentTask.state === "CANCELLED") && (
+              <>
+                {onArchiveToggle && (
+                  <button
+                    className="btn"
+                    disabled={actionBusy}
+                    onClick={() => onArchiveToggle(currentTask)}
+                  >
+                    {currentTask.archived_at ? "Unarchive" : "Archive"}
+                  </button>
+                )}
+                {onCloneRetry &&
+                  (currentTask.state === "FAILED" ||
+                    currentTask.state === "CANCELLED") && (
+                    <button
+                      className="btn btn-primary"
+                      disabled={actionBusy}
+                      onClick={() => onCloneRetry(currentTask)}
+                    >
+                      Clone &amp; Retry
+                    </button>
+                  )}
+              </>
             )}
           </div>
         </div>

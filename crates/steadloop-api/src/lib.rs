@@ -57,6 +57,7 @@ pub struct AddProjectRequest {
 #[derive(Debug, Deserialize)]
 pub struct TaskListQuery {
     pub state: Option<TaskState>,
+    pub include_archived: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +124,8 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/approve", post(handle_approve_task))
         .route("/tasks/{id}/request-changes", post(handle_request_changes))
         .route("/tasks/{id}/follow-up", post(handle_follow_up_task))
+        .route("/tasks/{id}/archive", post(handle_archive_task))
+        .route("/tasks/{id}/unarchive", post(handle_unarchive_task))
         .route("/tasks/{id}/wait", post(handle_wait_task))
         .route("/sessions/active", get(handle_active_sessions))
         .route("/updates/check", get(handle_check_updates))
@@ -262,7 +265,10 @@ async fn handle_list_tasks(
     State(state): State<ApiState>,
     Query(q): Query<TaskListQuery>,
 ) -> std::result::Result<Json<Vec<TaskRecord>>, (StatusCode, String)> {
-    let tasks = state.engine.storage.list_tasks(q.state).map_err(map_err)?;
+    let mut tasks = state.engine.storage.list_tasks(q.state).map_err(map_err)?;
+    if q.include_archived == Some(false) {
+        tasks.retain(|t| t.archived_at.is_none());
+    }
     Ok(Json(tasks))
 }
 
@@ -564,6 +570,32 @@ async fn handle_remove_project(
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
+async fn handle_archive_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state
+        .engine
+        .storage
+        .set_task_archived(&tid, Some(chrono::Utc::now()))
+        .map_err(map_err)?;
+    Ok(Json(task))
+}
+
+async fn handle_unarchive_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state
+        .engine
+        .storage
+        .set_task_archived(&tid, None)
+        .map_err(map_err)?;
+    Ok(Json(task))
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
@@ -667,6 +699,14 @@ impl ApiClient {
 
     pub async fn approve_task(&self, id: &str) -> Result<TaskRecord> {
         self.post_empty(&format!("/tasks/{id}/approve")).await
+    }
+
+    pub async fn archive_task(&self, id: &str) -> Result<TaskRecord> {
+        self.post_empty(&format!("/tasks/{id}/archive")).await
+    }
+
+    pub async fn unarchive_task(&self, id: &str) -> Result<TaskRecord> {
+        self.post_empty(&format!("/tasks/{id}/unarchive")).await
     }
 
     pub async fn request_changes(&self, id: &str, feedback: &str) -> Result<TaskRecord> {
@@ -873,5 +913,11 @@ mod tests {
 
         let approved = client.approve_task(task.id.as_str()).await.unwrap();
         assert_eq!(approved.state, TaskState::Completed);
+
+        let archived = client.archive_task(task.id.as_str()).await.unwrap();
+        assert!(archived.archived_at.is_some());
+
+        let unarchived = client.unarchive_task(task.id.as_str()).await.unwrap();
+        assert!(unarchived.archived_at.is_none());
     }
 }

@@ -15,6 +15,7 @@ interface NewTaskModalProps {
   open: boolean;
   projects: ProjectRecord[];
   defaultRepoPath: string | null;
+  cloneFrom?: TaskRecord | null;
   onClose: () => void;
   onCreated: (task: TaskRecord) => void;
   onProjectsChanged: () => void;
@@ -25,6 +26,7 @@ export function NewTaskModal({
   open,
   projects,
   defaultRepoPath,
+  cloneFrom,
   onClose,
   onCreated,
   onProjectsChanged,
@@ -47,6 +49,20 @@ export function NewTaskModal({
 
   useEffect(() => {
     if (!open) return;
+    if (cloneFrom) {
+      setRepoPath(cloneFrom.repo_path);
+      setBaseBranch(cloneFrom.base_branch ?? "");
+      setTitle(`${cloneFrom.title} (retry)`);
+      setPrompt(cloneFrom.prompt);
+      setRole(cloneFrom.role);
+      setEffort(cloneFrom.effort);
+      setComplexity(cloneFrom.complexity);
+      setRoutingPolicy(cloneFrom.routing_policy);
+      setCriteria(cloneFrom.acceptance_criteria ?? []);
+      setCriteriaDraft("");
+      setShowCriteria((cloneFrom.acceptance_criteria?.length ?? 0) > 0);
+      return;
+    }
     const initial =
       defaultRepoPath ?? projects[0]?.repo_path ?? "";
     setRepoPath(initial);
@@ -55,7 +71,7 @@ export function NewTaskModal({
     setCriteria([]);
     setCriteriaDraft("");
     setShowCriteria(false);
-  }, [open, defaultRepoPath]);
+  }, [open, defaultRepoPath, cloneFrom]);
 
   useEffect(() => {
     if (!open || !repoPath.trim()) {
