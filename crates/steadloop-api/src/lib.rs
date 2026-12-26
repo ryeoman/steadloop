@@ -1,3 +1,5 @@
+pub mod updates;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
@@ -13,7 +15,7 @@ use std::sync::Arc;
 use steadloop_core::{
     AgentEvent, Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord,
     ProviderHealthRecord, ProviderId, Result, SteadloopError, TaskId, TaskRecord, TaskSpec,
-    TaskState,
+    TaskState, UpdateInfo,
 };
 use steadloop_runtime::RuntimeEngine;
 use steadloop_worktree::{WorktreeDiff, WorktreeSnapshot};
@@ -94,6 +96,11 @@ pub struct TaskEventsResponse {
     pub live_session: Option<LiveSessionSnapshot>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateCheckQuery {
+    pub force: Option<bool>,
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let protected = Router::new()
         .route("/status", get(handle_status))
@@ -112,6 +119,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/request-changes", post(handle_request_changes))
         .route("/tasks/{id}/wait", post(handle_wait_task))
         .route("/sessions/active", get(handle_active_sessions))
+        .route("/updates/check", get(handle_check_updates))
         .route("/executions", get(handle_executions))
         .route(
             "/projects",
@@ -437,6 +445,14 @@ async fn handle_active_sessions(
     Ok(Json(state.engine.list_active_sessions().await))
 }
 
+async fn handle_check_updates(
+    State(state): State<ApiState>,
+    Query(q): Query<UpdateCheckQuery>,
+) -> Json<UpdateInfo> {
+    let info = updates::check_for_updates(&state.engine.config, q.force.unwrap_or(false)).await;
+    Json(info)
+}
+
 async fn handle_approve_task(
     State(state): State<ApiState>,
     Path(id): Path<String>,
@@ -616,6 +632,11 @@ impl ApiClient {
 
     pub async fn active_sessions(&self) -> Result<HashMap<String, LiveSessionSnapshot>> {
         self.get_json("/sessions/active").await
+    }
+
+    pub async fn check_update(&self, force: bool) -> Result<UpdateInfo> {
+        self.get_json(&format!("/updates/check?force={force}"))
+            .await
     }
 
     pub async fn approve_task(&self, id: &str) -> Result<TaskRecord> {

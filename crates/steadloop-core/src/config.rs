@@ -12,6 +12,14 @@ pub struct ModelProfileConfig {
     pub fast: Option<String>,
 }
 
+fn default_check_updates() -> bool {
+    true
+}
+
+fn default_update_repo() -> String {
+    "ryeoman/steadloop".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteadloopConfig {
     pub home_dir: PathBuf,
@@ -29,6 +37,10 @@ pub struct SteadloopConfig {
     pub execution_timeout_secs: u64,
     #[serde(default)]
     pub models: HashMap<String, ModelProfileConfig>,
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
 }
 
 impl SteadloopConfig {
@@ -59,6 +71,8 @@ impl SteadloopConfig {
             lease_duration_secs: 600,
             execution_timeout_secs: 900,
             models: HashMap::new(),
+            check_updates: true,
+            update_repo: default_update_repo(),
         }
     }
 

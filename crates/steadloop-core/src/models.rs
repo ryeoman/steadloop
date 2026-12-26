@@ -495,6 +495,42 @@ pub struct LiveSessionSnapshot {
     pub usage: Option<UsageMetadata>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateCheckState {
+    UpToDate,
+    UpdateAvailable,
+    Disabled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallChannel {
+    AppBundle,
+    Homebrew,
+    Cargo,
+    Standalone,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub state: UpdateCheckState,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub gui_download_url: Option<String>,
+    pub cli_download_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub install_channel: InstallChannel,
+    pub upgrade_hint: String,
+    pub checked_at: DateTime<Utc>,
+    pub from_cache: bool,
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
