@@ -14,7 +14,7 @@ use steadloop_core::{
     SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
 };
 use steadloop_runtime::RuntimeEngine;
-use steadloop_worktree::WorktreeSnapshot;
+use steadloop_worktree::{WorktreeDiff, WorktreeSnapshot};
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -56,6 +56,23 @@ pub struct ExecutionsQuery {
     pub task_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestChangesRequest {
+    pub feedback: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskLogsQuery {
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskLogsResponse {
+    pub content: String,
+    pub offset: usize,
+    pub running: bool,
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let protected = Router::new()
         .route("/status", get(handle_status))
@@ -64,8 +81,13 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/providers/{id}/disable", post(handle_provider_disable))
         .route("/tasks", get(handle_list_tasks).post(handle_submit_task))
         .route("/tasks/{id}", get(handle_get_task))
+        .route("/tasks/{id}/checkpoints", get(handle_task_checkpoints))
+        .route("/tasks/{id}/diff", get(handle_task_diff))
+        .route("/tasks/{id}/logs", get(handle_task_logs))
         .route("/tasks/{id}/resume", post(handle_resume_task))
         .route("/tasks/{id}/cancel", post(handle_cancel_task))
+        .route("/tasks/{id}/approve", post(handle_approve_task))
+        .route("/tasks/{id}/request-changes", post(handle_request_changes))
         .route("/tasks/{id}/wait", post(handle_wait_task))
         .route("/executions", get(handle_executions))
         .route(
@@ -251,6 +273,99 @@ async fn handle_cancel_task(
     Ok(Json(task))
 }
 
+async fn handle_task_checkpoints(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Vec<Checkpoint>>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let cps = state
+        .engine
+        .storage
+        .list_checkpoints(&tid)
+        .map_err(map_err)?;
+    Ok(Json(cps))
+}
+
+async fn handle_task_diff(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<WorktreeDiff>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state.engine.storage.get_task(&tid).map_err(map_err)?;
+    let Some(wt_path) = task.worktree_path.as_ref() else {
+        return Ok(Json(WorktreeDiff {
+            worktree_path: task.repo_path,
+            branch_name: task.branch_name.unwrap_or_default(),
+            status_porcelain: String::new(),
+            changed_files: Vec::new(),
+            diff_stat: String::new(),
+            full_diff: String::new(),
+        }));
+    };
+    let diff = state
+        .engine
+        .worktrees
+        .full_diff(wt_path)
+        .map_err(map_err)?;
+    Ok(Json(diff))
+}
+
+async fn handle_task_logs(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Query(q): Query<TaskLogsQuery>,
+) -> std::result::Result<Json<TaskLogsResponse>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state.engine.storage.get_task(&tid).map_err(map_err)?;
+    let (content, offset) = state
+        .engine
+        .read_task_logs(&tid, q.offset.unwrap_or(0))
+        .map_err(map_err)?;
+    let running = matches!(
+        task.state,
+        TaskState::Pending
+            | TaskState::Planning
+            | TaskState::Assigned
+            | TaskState::Running
+            | TaskState::Checkpointing
+            | TaskState::Handoff
+    );
+    Ok(Json(TaskLogsResponse {
+        content,
+        offset,
+        running,
+    }))
+}
+
+async fn handle_approve_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state.engine.approve_task(&tid).map_err(map_err)?;
+    Ok(Json(task))
+}
+
+async fn handle_request_changes(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<RequestChangesRequest>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state
+        .engine
+        .request_changes(&tid, &req.feedback)
+        .map_err(map_err)?;
+    let engine = state.engine.clone();
+    let tid_clone = tid.clone();
+    tokio::spawn(async move {
+        if let Err(e) = engine.run_task_to_settlement(&tid_clone).await {
+            tracing::error!(task_id = %tid_clone, error = %e, "re-queued task execution failed");
+        }
+    });
+    Ok(Json(task))
+}
+
 async fn handle_wait_task(
     State(state): State<ApiState>,
     Path(id): Path<String>,
@@ -373,6 +488,32 @@ impl ApiClient {
         self.post_empty(&format!("/tasks/{id}/cancel")).await
     }
 
+    pub async fn task_checkpoints(&self, id: &str) -> Result<Vec<Checkpoint>> {
+        self.get_json(&format!("/tasks/{id}/checkpoints")).await
+    }
+
+    pub async fn task_diff(&self, id: &str) -> Result<WorktreeDiff> {
+        self.get_json(&format!("/tasks/{id}/diff")).await
+    }
+
+    pub async fn task_logs(&self, id: &str, offset: usize) -> Result<TaskLogsResponse> {
+        self.get_json(&format!("/tasks/{id}/logs?offset={offset}")).await
+    }
+
+    pub async fn approve_task(&self, id: &str) -> Result<TaskRecord> {
+        self.post_empty(&format!("/tasks/{id}/approve")).await
+    }
+
+    pub async fn request_changes(&self, id: &str, feedback: &str) -> Result<TaskRecord> {
+        self.post_json(
+            &format!("/tasks/{id}/request-changes"),
+            &RequestChangesRequest {
+                feedback: feedback.to_string(),
+            },
+        )
+        .await
+    }
+
     pub async fn wait_task(&self, id: &str) -> Result<TaskRecord> {
         self.post_empty(&format!("/tasks/{id}/wait")).await
     }
@@ -452,5 +593,88 @@ impl ApiClient {
             return Err(SteadloopError::Provider(format!("HTTP {status}: {text}")));
         }
         serde_json::from_str(&text).map_err(|e| SteadloopError::Provider(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steadloop_core::{
+        AgentRole, EffortLevel, RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec,
+    };
+    use steadloop_storage::Storage;
+
+    async fn spawn_test_server() -> (String, Arc<RuntimeEngine>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = SteadloopConfig::for_home(dir.path());
+        std::mem::forget(dir);
+        let storage = Storage::open_in_memory().unwrap();
+        let engine = Arc::new(RuntimeEngine::new(config, storage, Vec::new()));
+        let app = build_router(ApiState {
+            engine: engine.clone(),
+            auth_token: "test-token".into(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr.to_string(), engine)
+    }
+
+    #[tokio::test]
+    async fn api_exposes_checkpoints_diff_logs_and_review_actions() {
+        let (addr, engine) = spawn_test_server().await;
+        let client = ApiClient::new(&addr, "test-token");
+        assert!(client.health().await);
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "API test".into(),
+                prompt: "Original".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+            })
+            .unwrap();
+
+        let cps = client.task_checkpoints(task.id.as_str()).await.unwrap();
+        assert!(cps.is_empty());
+
+        let diff = client.task_diff(task.id.as_str()).await.unwrap();
+        assert!(diff.full_diff.is_empty());
+
+        let logs = client.task_logs(task.id.as_str(), 0).await.unwrap();
+        assert!(logs.running);
+
+        // Transition to ReviewRequired and approve
+        engine
+            .storage
+            .transition_task(&task.id, TaskState::Assigned, None, None, None, false, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(&task.id, TaskState::Running, None, None, None, true, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(
+                &task.id,
+                TaskState::ReviewRequired,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let approved = client.approve_task(task.id.as_str()).await.unwrap();
+        assert_eq!(approved.state, TaskState::Completed);
     }
 }

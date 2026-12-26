@@ -14,3 +14,7 @@ steadloop-runtime = { path = "../steadloop-runtime" }
 steadloop-worktree = { path = "../steadloop-worktree" }
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+steadloop-storage = { path = "../steadloop-storage" }
+tempfile.workspace = true
