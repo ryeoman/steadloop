@@ -27,6 +27,13 @@ pub struct RuntimeEngine {
     event_bus: broadcast::Sender<AgentEvent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyStatus {
+    Ready,
+    Waiting(Vec<TaskId>),
+    BlockedByFailed(TaskId),
+}
+
 impl RuntimeEngine {
     pub fn new(
         config: SteadloopConfig,
@@ -338,6 +345,46 @@ impl RuntimeEngine {
         Ok(reconciled)
     }
 
+    pub fn check_dependencies(&self, task: &TaskRecord) -> Result<DependencyStatus> {
+        if task.depends_on.is_empty() {
+            return Ok(DependencyStatus::Ready);
+        }
+        let mut waiting = Vec::new();
+        for dep_id in &task.depends_on {
+            let dep = self.storage.get_task(dep_id)?;
+            match dep.state {
+                TaskState::Completed => {}
+                TaskState::Failed | TaskState::Cancelled => {
+                    return Ok(DependencyStatus::BlockedByFailed(dep_id.clone()));
+                }
+                _ => waiting.push(dep_id.clone()),
+            }
+        }
+        if waiting.is_empty() {
+            Ok(DependencyStatus::Ready)
+        } else {
+            Ok(DependencyStatus::Waiting(waiting))
+        }
+    }
+
+    pub async fn dispatch_ready_dependents(self: &Arc<Self>, completed_id: &TaskId) -> Result<()> {
+        let dependents = self.storage.list_dependent_tasks(completed_id)?;
+        for dep in dependents {
+            if dep.state == TaskState::Pending
+                && matches!(self.check_dependencies(&dep)?, DependencyStatus::Ready)
+            {
+                let engine = Arc::clone(self);
+                let tid = dep.id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = engine.run_task_to_settlement(&tid).await {
+                        engine.append_task_log(&tid, &format!("dependent task execution failed: {e}"));
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run_task_to_settlement(&self, task_id: &TaskId) -> Result<TaskRecord> {
         self.run_task_with_depth(task_id, 0).await
     }
@@ -386,6 +433,23 @@ impl RuntimeEngine {
                 depth: delegation_depth,
                 max_depth: self.config.max_delegation_depth,
             });
+        }
+
+        let pre_task = self.storage.get_task(task_id)?;
+        match self.check_dependencies(&pre_task)? {
+            DependencyStatus::Ready => {}
+            DependencyStatus::Waiting(_) => return Ok(pre_task),
+            DependencyStatus::BlockedByFailed(dep_id) => {
+                return self.storage.transition_task(
+                    task_id,
+                    TaskState::Blocked,
+                    None,
+                    None,
+                    Some(&format!("upstream dependency {dep_id} did not complete")),
+                    false,
+                    false,
+                );
+            }
         }
 
         let pid = std::process::id();
@@ -1208,6 +1272,7 @@ mod tests {
                 routing_policy: RoutingPolicy::Balanced,
                 idempotency_key: None,
                 acceptance_criteria: vec![],
+                depends_on: vec![],
             })
             .unwrap();
         engine
@@ -1263,6 +1328,7 @@ mod tests {
                 routing_policy: RoutingPolicy::Balanced,
                 idempotency_key: None,
                 acceptance_criteria: vec![],
+                depends_on: vec![],
             })
             .unwrap();
         assert!(engine.approve_task(&pending.id).is_err());
@@ -1320,5 +1386,59 @@ mod tests {
         assert!(!chunk2.contains("line one"));
         assert!(chunk2.contains("line two"));
         assert!(off2 > off1);
+    }
+
+    #[tokio::test]
+    async fn dependency_gating_waits_and_blocks_on_failed_upstream() {
+        let engine = test_engine();
+        let upstream = engine
+            .submit_task(&TaskSpec {
+                title: "Upstream".into(),
+                prompt: "First".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+        let downstream = engine
+            .submit_task(&TaskSpec {
+                title: "Downstream".into(),
+                prompt: "Second".into(),
+                role: AgentRole::Tester,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![upstream.id.clone()],
+            })
+            .unwrap();
+
+        let waited = engine.run_task_to_settlement(&downstream.id).await.unwrap();
+        assert_eq!(waited.state, TaskState::Pending);
+
+        engine
+            .storage
+            .transition_task(&upstream.id, TaskState::Assigned, None, None, None, false, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(&upstream.id, TaskState::Running, None, None, None, true, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(&upstream.id, TaskState::Failed, None, None, Some("boom"), false, false)
+            .unwrap();
+
+        let blocked = engine.run_task_to_settlement(&downstream.id).await.unwrap();
+        assert_eq!(blocked.state, TaskState::Blocked);
     }
 }

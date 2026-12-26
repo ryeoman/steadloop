@@ -54,6 +54,7 @@ export const ContinuityEdge = memo(function ContinuityEdge({
   const { color, className, dasharray } = edgeStroke(d.state);
   const showHandoffLabel =
     d.state === "HANDOFF" || d.state === "CHECKPOINTING";
+  const showDepLabel = Boolean(d.isDependency) && !showHandoffLabel;
 
   return (
     <>
@@ -63,12 +64,12 @@ export const ContinuityEdge = memo(function ContinuityEdge({
         className={className}
         style={{
           stroke: color,
-          strokeWidth: 1.8,
+          strokeWidth: d.isDependency ? 2 : 1.8,
           strokeDasharray: dasharray,
           opacity: d.dimmed ? 0.2 : 0.88,
         }}
       />
-      {showHandoffLabel && (
+      {(showHandoffLabel || showDepLabel) && (
         <EdgeLabelRenderer>
           <div
             style={{
@@ -77,16 +78,20 @@ export const ContinuityEdge = memo(function ContinuityEdge({
               pointerEvents: "none",
               padding: "2px 8px",
               borderRadius: 999,
-              border: "1px solid var(--purple)",
+              border: showHandoffLabel
+                ? "1px solid var(--purple)"
+                : "1px solid var(--border-default)",
               background: "var(--bg-panel)",
-              color: "var(--purple)",
+              color: showHandoffLabel ? "var(--purple)" : "var(--text-muted)",
               fontSize: 10.5,
               fontFamily: "var(--font-mono)",
               fontWeight: 600,
               opacity: d.dimmed ? 0.25 : 1,
             }}
           >
-            handoff #{Math.max(1, d.handoffCount)}
+            {showHandoffLabel
+              ? `handoff #${Math.max(1, d.handoffCount)}`
+              : "depends on"}
           </div>
         </EdgeLabelRenderer>
       )}

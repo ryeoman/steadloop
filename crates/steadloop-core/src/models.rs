@@ -208,6 +208,8 @@ pub struct TaskSpec {
     pub routing_policy: RoutingPolicy,
     pub idempotency_key: Option<String>,
     pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<TaskId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +242,8 @@ pub struct TaskRecord {
     pub archived_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub provider_lineage: Vec<ProviderId>,
+    #[serde(default)]
+    pub depends_on: Vec<TaskId>,
 }
 
 fn default_attempt_number() -> u32 {

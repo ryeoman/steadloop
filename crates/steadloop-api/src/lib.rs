@@ -102,9 +102,15 @@ pub struct TaskEventsResponse {
     pub live_session: Option<LiveSessionSnapshot>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckQuery {
     pub force: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskConflictInfo {
+    pub conflicting_task_ids: Vec<String>,
+    pub overlapping_files: Vec<String>,
 }
 
 pub fn build_router(state: ApiState) -> Router {
@@ -114,6 +120,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/providers/{id}/enable", post(handle_provider_enable))
         .route("/providers/{id}/disable", post(handle_provider_disable))
         .route("/tasks", get(handle_list_tasks).post(handle_submit_task))
+        .route("/tasks/conflicts", get(handle_task_conflicts))
         .route("/tasks/{id}", get(handle_get_task))
         .route("/tasks/{id}/checkpoints", get(handle_task_checkpoints))
         .route("/tasks/{id}/diff", get(handle_task_diff))
@@ -471,6 +478,13 @@ async fn handle_approve_task(
 ) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
     let tid = TaskId::from_string(id);
     let task = state.engine.approve_task(&tid).map_err(map_err)?;
+    let engine = state.engine.clone();
+    let tid_clone = tid.clone();
+    tokio::spawn(async move {
+        if let Err(e) = engine.dispatch_ready_dependents(&tid_clone).await {
+            tracing::error!(task_id = %tid_clone, error = %e, "failed to dispatch dependent tasks");
+        }
+    });
     Ok(Json(task))
 }
 
@@ -596,6 +610,73 @@ async fn handle_unarchive_task(
     Ok(Json(task))
 }
 
+async fn handle_task_conflicts(
+    State(state): State<ApiState>,
+) -> std::result::Result<Json<HashMap<String, TaskConflictInfo>>, (StatusCode, String)> {
+    let tasks = state.engine.storage.list_tasks(None).map_err(map_err)?;
+    let mut by_repo: HashMap<PathBuf, Vec<(String, Vec<String>)>> = HashMap::new();
+
+    for t in tasks {
+        if t.archived_at.is_some() || t.state.is_terminal() {
+            continue;
+        }
+        let Some(ref wt) = t.worktree_path else {
+            continue;
+        };
+        let Ok(snap) = state.engine.worktrees.inspect_worktree(wt) else {
+            continue;
+        };
+        if snap.changed_files.is_empty() {
+            continue;
+        }
+        let norm_repo = std::fs::canonicalize(&t.repo_path).unwrap_or(t.repo_path);
+        let changed: Vec<String> = snap
+            .changed_files
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        by_repo
+            .entry(norm_repo)
+            .or_default()
+            .push((t.id.to_string(), changed));
+    }
+
+    let mut out: HashMap<String, TaskConflictInfo> = HashMap::new();
+    for entries in by_repo.values() {
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                let (id_a, files_a) = &entries[i];
+                let (id_b, files_b) = &entries[j];
+                let overlap: Vec<String> = files_a
+                    .iter()
+                    .filter(|f| files_b.contains(f))
+                    .cloned()
+                    .collect();
+                if overlap.is_empty() {
+                    continue;
+                }
+                for (self_id, other_id) in [(id_a, id_b), (id_b, id_a)] {
+                    let info = out.entry(self_id.clone()).or_insert_with(|| TaskConflictInfo {
+                        conflicting_task_ids: Vec::new(),
+                        overlapping_files: Vec::new(),
+                    });
+                    if !info.conflicting_task_ids.contains(other_id) {
+                        info.conflicting_task_ids.push(other_id.clone());
+                    }
+                    for f in &overlap {
+                        if !info.overlapping_files.contains(f) {
+                            info.overlapping_files.push(f.clone());
+                        }
+                    }
+                    info.overlapping_files.sort();
+                }
+            }
+        }
+    }
+
+    Ok(Json(out))
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
@@ -707,6 +788,10 @@ impl ApiClient {
 
     pub async fn unarchive_task(&self, id: &str) -> Result<TaskRecord> {
         self.post_empty(&format!("/tasks/{id}/unarchive")).await
+    }
+
+    pub async fn task_conflicts(&self) -> Result<HashMap<String, TaskConflictInfo>> {
+        self.get_json("/tasks/conflicts").await
     }
 
     pub async fn request_changes(&self, id: &str, feedback: &str) -> Result<TaskRecord> {
@@ -855,6 +940,7 @@ mod tests {
                 routing_policy: RoutingPolicy::Balanced,
                 idempotency_key: None,
                 acceptance_criteria: vec![],
+                depends_on: vec![],
             })
             .unwrap();
 
@@ -919,5 +1005,8 @@ mod tests {
 
         let unarchived = client.unarchive_task(task.id.as_str()).await.unwrap();
         assert!(unarchived.archived_at.is_none());
+
+        let conflicts = client.task_conflicts().await.unwrap();
+        assert!(conflicts.is_empty());
     }
 }

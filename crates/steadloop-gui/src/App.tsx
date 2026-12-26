@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api/client";
-import { canvasApi, type RepoSummary } from "./api/canvas";
+import { canvasApi, type RepoSummary, type TaskConflictInfo } from "./api/canvas";
 import {
   InspectorDrawer,
   type InspectorTab,
@@ -64,6 +64,9 @@ export default function App() {
   const [repoSummaries, setRepoSummaries] = useState<
     Record<string, RepoSummary>
   >({});
+  const [taskConflicts, setTaskConflicts] = useState<
+    Record<string, TaskConflictInfo>
+  >({});
 
   const [selectedProjectPath, setSelectedProjectPath] = useState<string | null>(
     null,
@@ -98,6 +101,7 @@ export default function App() {
   const [newTaskRepoOverride, setNewTaskRepoOverride] = useState<string | null>(
     null,
   );
+  const [newTaskDependsOn, setNewTaskDependsOn] = useState<string[]>([]);
   const [cloneFromTask, setCloneFromTask] = useState<TaskRecord | null>(null);
   const [providersOpen, setProvidersOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -166,14 +170,16 @@ export default function App() {
       const status = await api.getDaemonStatus();
       setDaemonOnline(status.healthy);
       setProviders(status.providers);
-      const [projs, taskList, sessions] = await Promise.all([
+      const [projs, taskList, sessions, conflicts] = await Promise.all([
         api.listProjects(),
         api.listTasks(),
         api.listActiveSessions().catch(() => ({})),
+        canvasApi.getTaskConflicts().catch(() => ({})),
       ]);
       setProjects(projs);
       setTasks(taskList);
       setActiveSessions(sessions);
+      setTaskConflicts(conflicts);
       setErrorBanner(null);
     } catch {
       setDaemonOnline(false);
@@ -477,6 +483,7 @@ export default function App() {
               tasks={tasks}
               repoSummaries={repoSummaries}
               activeSessions={activeSessions}
+              taskConflicts={taskConflicts}
               selectedProjectPath={selectedProjectPath}
               selectedTaskId={selectedTaskId}
               focusNodeRequest={focusNodeRequest}
@@ -487,6 +494,7 @@ export default function App() {
               onToggleShowArchived={() => setShowArchived((v) => !v)}
               onNewTask={(repoPath) => {
                 setCloneFromTask(null);
+                setNewTaskDependsOn([]);
                 setNewTaskRepoOverride(repoPath ?? null);
                 setNewTaskOpen(true);
               }}
@@ -500,6 +508,12 @@ export default function App() {
               onResumeTask={handleResumeTask}
               onArchiveToggle={handleArchiveToggle}
               onCloneRetry={handleCloneRetry}
+              onChainTask={(task) => {
+                setCloneFromTask(null);
+                setNewTaskRepoOverride(task.repo_path);
+                setNewTaskDependsOn([task.id]);
+                setNewTaskOpen(true);
+              }}
               onOpenTerminal={(p) =>
                 canvasApi.openInTerminal(p).catch((e) => setErrorBanner(String(e)))
               }
@@ -597,9 +611,12 @@ export default function App() {
         projects={projects}
         defaultRepoPath={newTaskRepoOverride ?? selectedProjectPath}
         cloneFrom={cloneFromTask}
+        existingTasks={tasks}
+        defaultDependsOn={newTaskDependsOn}
         onClose={() => {
           setNewTaskOpen(false);
           setCloneFromTask(null);
+          setNewTaskDependsOn([]);
         }}
         onCreated={(t) => {
           setSelectedTaskId(t.id);

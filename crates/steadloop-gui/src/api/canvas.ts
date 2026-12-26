@@ -12,11 +12,18 @@ export interface RepoSummary {
   is_dirty: boolean;
 }
 
+export interface TaskConflictInfo {
+  conflicting_task_ids: string[];
+  overlapping_files: string[];
+}
+
 export const canvasApi = {
   archiveTask: (id: string) => invoke<TaskRecord>("archive_task", { id }),
   unarchiveTask: (id: string) => invoke<TaskRecord>("unarchive_task", { id }),
   getRepoSummary: (path: string) =>
     invoke<RepoSummary>("get_repo_summary", { path }),
+  getTaskConflicts: () =>
+    invoke<Record<string, TaskConflictInfo>>("get_task_conflicts"),
   openInTerminal: (path: string) =>
     invoke<void>("open_in_terminal", { path }),
   openInFinder: (path: string) => invoke<void>("open_in_finder", { path }),

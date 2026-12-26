@@ -629,6 +629,7 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
                 routing_policy: RoutingPolicy::Balanced,
                 idempotency_key: None,
                 acceptance_criteria: vec![],
+                depends_on: vec![],
             };
             let mut task = client.submit_task(&spec).await?;
             if wait {

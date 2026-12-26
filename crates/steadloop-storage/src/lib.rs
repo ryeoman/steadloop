@@ -166,6 +166,12 @@ impl Storage {
             "provider_lineage_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        Self::ensure_column(
+            &conn,
+            "tasks",
+            "depends_on_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         Ok(())
     }
 
@@ -212,6 +218,26 @@ impl Storage {
             return Ok(existing);
         }
 
+        let mut deduped_deps: Vec<TaskId> = Vec::new();
+        for dep in &spec.depends_on {
+            if !deduped_deps.contains(dep) {
+                let exists: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM tasks WHERE id = ?1",
+                        params![dep.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+                if exists.is_none() {
+                    return Err(SteadloopError::NotFound(format!(
+                        "dependency task {dep}"
+                    )));
+                }
+                deduped_deps.push(dep.clone());
+            }
+        }
+
         let now = Utc::now();
         let record = TaskRecord {
             id: TaskId::new(),
@@ -240,6 +266,7 @@ impl Storage {
             updated_at: now,
             archived_at: None,
             provider_lineage: Vec::new(),
+            depends_on: deduped_deps,
         };
 
         let tx = conn
@@ -250,8 +277,9 @@ impl Storage {
                 id, title, prompt, role, complexity, effort, repo_path, base_branch,
                 worktree_path, branch_name, routing_policy, state, assigned_provider, assigned_model,
                 attempt_count, handoff_count, lease_owner, lease_pid, lease_expires_at,
-                idempotency_key, acceptance_criteria, last_error, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                idempotency_key, acceptance_criteria, last_error, created_at, updated_at,
+                depends_on_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 record.id.as_str(),
                 record.title,
@@ -277,6 +305,7 @@ impl Storage {
                 Option::<String>::None,
                 record.created_at.to_rfc3339(),
                 record.updated_at.to_rfc3339(),
+                serde_json::to_string(&record.depends_on).unwrap(),
             ],
         )
         .map_err(|e| SteadloopError::Storage(e.to_string()))?;
@@ -337,6 +366,14 @@ impl Storage {
             }
         }
         Ok(out)
+    }
+
+    pub fn list_dependent_tasks(&self, upstream_id: &TaskId) -> Result<Vec<TaskRecord>> {
+        let all = self.list_tasks(None)?;
+        Ok(all
+            .into_iter()
+            .filter(|t| t.depends_on.contains(upstream_id))
+            .collect())
     }
 
     pub fn set_task_worktree(
@@ -992,6 +1029,9 @@ impl Storage {
         let lineage_s: String = row
             .get("provider_lineage_json")
             .unwrap_or_else(|_| "[]".to_string());
+        let depends_s: String = row
+            .get("depends_on_json")
+            .unwrap_or_else(|_| "[]".to_string());
 
         Ok(TaskRecord {
             id: TaskId::from_string(id),
@@ -1020,6 +1060,7 @@ impl Storage {
             updated_at: parse_dt(&updated_s),
             archived_at: archived_s.map(|s| parse_dt(&s)),
             provider_lineage: serde_json::from_str(&lineage_s).unwrap_or_default(),
+            depends_on: serde_json::from_str(&depends_s).unwrap_or_default(),
         })
     }
 
@@ -1154,6 +1195,7 @@ mod tests {
             routing_policy: RoutingPolicy::Balanced,
             idempotency_key: key.map(str::to_string),
             acceptance_criteria: vec!["cargo test passes".into()],
+            depends_on: vec![],
         }
     }
 
@@ -1328,6 +1370,7 @@ mod tests {
                 routing_policy: RoutingPolicy::Balanced,
                 idempotency_key: None,
                 acceptance_criteria: vec![],
+                depends_on: vec![],
             })
             .unwrap();
         assert!(t.archived_at.is_none());
@@ -1400,5 +1443,31 @@ mod tests {
         assert!(archived.archived_at.is_some());
         let unarchived = store.set_task_archived(&t.id, None).unwrap();
         assert!(unarchived.archived_at.is_none());
+    }
+
+    #[test]
+    fn task_dependencies_persisted_and_validated() {
+        let store = Storage::open_in_memory().unwrap();
+        let upstream = store.create_task(&sample_spec(None)).unwrap();
+
+        let missing_err = store
+            .create_task(&TaskSpec {
+                depends_on: vec![TaskId::from_string("nonexistent-id")],
+                ..sample_spec(None)
+            })
+            .unwrap_err();
+        assert!(matches!(missing_err, SteadloopError::NotFound(_)));
+
+        let downstream = store
+            .create_task(&TaskSpec {
+                depends_on: vec![upstream.id.clone(), upstream.id.clone()],
+                ..sample_spec(None)
+            })
+            .unwrap();
+        assert_eq!(downstream.depends_on, vec![upstream.id.clone()]);
+
+        let deps = store.list_dependent_tasks(&upstream.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].id, downstream.id);
     }
 }

@@ -158,6 +158,7 @@ mod tests {
             updated_at: now,
             archived_at: None,
             provider_lineage: vec![],
+            depends_on: vec![],
         }
     }
 

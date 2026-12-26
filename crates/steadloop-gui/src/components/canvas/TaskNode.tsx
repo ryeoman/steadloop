@@ -15,6 +15,7 @@ import {
   GitMerge,
   History,
   Layers,
+  Link2,
   Play,
   Terminal,
 } from "lucide-react";
@@ -100,7 +101,7 @@ function formatElapsed(iso: string): string {
 
 export const TaskNode = memo(function TaskNode({ data }: NodeProps) {
   const d = data as TaskNodeData;
-  const { task, liveSession, density, selected, dimmed } = d;
+  const { task, liveSession, conflict, waitingDepCount, density, selected, dimmed } = d;
 
   const isRunning = task.state === "RUNNING";
   const isStalled =
@@ -139,6 +140,16 @@ export const TaskNode = memo(function TaskNode({ data }: NodeProps) {
           width: 8,
           height: 8,
           background: stateDotColor(task.state),
+          border: "2px solid var(--bg-panel)",
+        }}
+      />
+      <Handle
+        type="source"
+        position={Position.Right}
+        style={{
+          width: 8,
+          height: 8,
+          background: "var(--border-strong)",
           border: "2px solid var(--bg-panel)",
         }}
       />
@@ -258,6 +269,36 @@ export const TaskNode = memo(function TaskNode({ data }: NodeProps) {
             flexShrink: 0,
           }}
         >
+          {waitingDepCount > 0 && task.state === "PENDING" && (
+            <span
+              className="badge"
+              style={{
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-default)",
+                color: "var(--text-secondary)",
+                fontSize: 10,
+                padding: "1px 5px",
+              }}
+              title={`Waiting on ${waitingDepCount} upstream task(s)`}
+            >
+              Wait {waitingDepCount}
+            </span>
+          )}
+          {conflict && (
+            <span
+              className="badge"
+              style={{
+                background: "var(--amber-soft)",
+                color: "var(--amber)",
+                fontSize: 10,
+                padding: "1px 5px",
+              }}
+              title={`Worktree file overlap with ${conflict.conflicting_task_ids.map((id) => id.slice(0, 6)).join(", ")}: ${conflict.overlapping_files.join(", ")}`}
+            >
+              <AlertTriangle size={10} />
+              Overlap {conflict.overlapping_files.length}
+            </span>
+          )}
           {isStalled && (
             <span
               className="badge"
@@ -310,6 +351,16 @@ export const TaskNode = memo(function TaskNode({ data }: NodeProps) {
             }}
           >
             <History size={11} />
+          </button>
+          <button
+            className="node-icon-btn nodrag"
+            title="Chain follow-up task (depends on this task)"
+            onClick={(e) => {
+              e.stopPropagation();
+              d.onChainTask(task);
+            }}
+          >
+            <Link2 size={11} />
           </button>
           {task.worktree_path && (
             <>

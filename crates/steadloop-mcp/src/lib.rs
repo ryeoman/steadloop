@@ -202,6 +202,8 @@ async fn call_tool(client: &ApiClient, name: &str, args: Value) -> Result<Value>
                 idempotency_key: args["idempotency_key"].as_str().map(str::to_string),
                 acceptance_criteria: serde_json::from_value(args["acceptance_criteria"].clone())
                     .unwrap_or_default(),
+                depends_on: serde_json::from_value(args["depends_on"].clone())
+                    .unwrap_or_default(),
             };
             Ok(serde_json::to_value(client.submit_task(&spec).await?).unwrap())
         }

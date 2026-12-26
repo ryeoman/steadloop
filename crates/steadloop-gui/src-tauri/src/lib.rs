@@ -187,6 +187,13 @@ async fn collect_allowed_paths(client: &ApiClient) -> Result<Vec<PathBuf>, Strin
 }
 
 #[tauri::command]
+async fn get_task_conflicts(
+    state: State<'_, GuiState>,
+) -> Result<HashMap<String, steadloop_api::TaskConflictInfo>, String> {
+    state.client.task_conflicts().await.map_err(err_str)
+}
+
+#[tauri::command]
 async fn open_in_terminal(state: State<'_, GuiState>, path: String) -> Result<(), String> {
     let allowed = collect_allowed_paths(&state.client).await?;
     let safe = canvas::validate_allowlisted_path(&path, &allowed)?;
@@ -326,6 +333,7 @@ pub fn run() {
             archive_task,
             unarchive_task,
             get_repo_summary,
+            get_task_conflicts,
             open_in_terminal,
             open_in_finder,
             open_in_editor,

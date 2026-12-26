@@ -16,6 +16,8 @@ interface NewTaskModalProps {
   projects: ProjectRecord[];
   defaultRepoPath: string | null;
   cloneFrom?: TaskRecord | null;
+  existingTasks?: TaskRecord[];
+  defaultDependsOn?: string[];
   onClose: () => void;
   onCreated: (task: TaskRecord) => void;
   onProjectsChanged: () => void;
@@ -27,6 +29,8 @@ export function NewTaskModal({
   projects,
   defaultRepoPath,
   cloneFrom,
+  existingTasks = [],
+  defaultDependsOn = [],
   onClose,
   onCreated,
   onProjectsChanged,
@@ -45,6 +49,8 @@ export function NewTaskModal({
   const [showCriteria, setShowCriteria] = useState(false);
   const [criteria, setCriteria] = useState<string[]>([]);
   const [criteriaDraft, setCriteriaDraft] = useState("");
+  const [dependsOn, setDependsOn] = useState<string[]>([]);
+  const [showDependsOn, setShowDependsOn] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -61,6 +67,8 @@ export function NewTaskModal({
       setCriteria(cloneFrom.acceptance_criteria ?? []);
       setCriteriaDraft("");
       setShowCriteria((cloneFrom.acceptance_criteria?.length ?? 0) > 0);
+      setDependsOn(cloneFrom.depends_on ?? []);
+      setShowDependsOn((cloneFrom.depends_on?.length ?? 0) > 0);
       return;
     }
     const initial =
@@ -71,6 +79,8 @@ export function NewTaskModal({
     setCriteria([]);
     setCriteriaDraft("");
     setShowCriteria(false);
+    setDependsOn(defaultDependsOn);
+    setShowDependsOn(defaultDependsOn.length > 0);
   }, [open, defaultRepoPath, cloneFrom]);
 
   useEffect(() => {
@@ -143,6 +153,7 @@ export function NewTaskModal({
         routing_policy: routingPolicy,
         idempotency_key: null,
         acceptance_criteria: criteria,
+        depends_on: dependsOn,
       });
       onCreated(task);
       onClose();
@@ -521,6 +532,98 @@ export function NewTaskModal({
                     Add
                   </button>
                 </div>
+              </div>
+            )}
+          </div>
+
+          {/* Depends On Selector */}
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowDependsOn((v) => !v)}
+              style={{
+                background: "transparent",
+                border: "none",
+                padding: 0,
+                display: "flex",
+                alignItems: "center",
+                gap: 5,
+                fontSize: 12,
+                color: "var(--text-secondary)",
+                fontWeight: 600,
+              }}
+            >
+              {showDependsOn ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              Depends On
+              {dependsOn.length > 0 && (
+                <span className="badge badge-running">{dependsOn.length}</span>
+              )}
+            </button>
+
+            {showDependsOn && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: 10,
+                  borderRadius: 8,
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  maxHeight: 140,
+                  overflowY: "auto",
+                }}
+              >
+                {existingTasks.filter(
+                  (t) =>
+                    !t.archived_at &&
+                    (!repoPath.trim() || t.repo_path === repoPath.trim()),
+                ).length === 0 ? (
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    No tasks in this repository to depend on yet.
+                  </span>
+                ) : (
+                  existingTasks
+                    .filter(
+                      (t) =>
+                        !t.archived_at &&
+                        (!repoPath.trim() || t.repo_path === repoPath.trim()),
+                    )
+                    .map((t) => {
+                      const checked = dependsOn.includes(t.id);
+                      return (
+                        <label
+                          key={t.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setDependsOn((prev) =>
+                                e.target.checked
+                                  ? [...prev, t.id]
+                                  : prev.filter((id) => id !== t.id),
+                              );
+                            }}
+                          />
+                          <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {t.title}
+                          </span>
+                          <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                            {t.state}
+                          </span>
+                        </label>
+                      );
+                    })
+                )}
               </div>
             )}
           </div>

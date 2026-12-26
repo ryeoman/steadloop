@@ -9,7 +9,7 @@ import {
   type NodeTypes,
 } from "@xyflow/react";
 import { FolderPlus, Plus } from "lucide-react";
-import type { RepoSummary } from "../../api/canvas";
+import type { RepoSummary, TaskConflictInfo } from "../../api/canvas";
 import type {
   LiveSessionSnapshot,
   ProjectRecord,
@@ -41,6 +41,7 @@ interface TaskCanvasProps {
   tasks: TaskRecord[];
   repoSummaries: Record<string, RepoSummary>;
   activeSessions: Record<string, LiveSessionSnapshot>;
+  taskConflicts: Record<string, TaskConflictInfo>;
   selectedProjectPath: string | null;
   selectedTaskId: string | null;
   focusNodeRequest: { nodeId: string; nonce: number } | null;
@@ -60,6 +61,7 @@ interface TaskCanvasProps {
   onResumeTask: (taskId: string) => void;
   onArchiveToggle: (task: TaskRecord) => void;
   onCloneRetry: (task: TaskRecord) => void;
+  onChainTask: (task: TaskRecord) => void;
   onOpenTerminal: (path: string) => void;
   onOpenFinder: (path: string) => void;
   onOpenEditor: (path: string) => void;
@@ -91,6 +93,7 @@ function TaskCanvasInner(props: TaskCanvasProps) {
         tasks: props.tasks,
         repoSummaries: props.repoSummaries,
         activeSessions: props.activeSessions,
+        taskConflicts: props.taskConflicts,
         selectedProjectPath: props.selectedProjectPath,
         selectedTaskId: props.selectedTaskId,
         showArchived: props.showArchived,
@@ -110,6 +113,7 @@ function TaskCanvasInner(props: TaskCanvasProps) {
           onResumeTask: props.onResumeTask,
           onArchiveToggle: props.onArchiveToggle,
           onCloneRetry: props.onCloneRetry,
+          onChainTask: props.onChainTask,
         },
       }),
     [
@@ -117,6 +121,7 @@ function TaskCanvasInner(props: TaskCanvasProps) {
       props.tasks,
       props.repoSummaries,
       props.activeSessions,
+      props.taskConflicts,
       props.selectedProjectPath,
       props.selectedTaskId,
       props.showArchived,
@@ -135,6 +140,7 @@ function TaskCanvasInner(props: TaskCanvasProps) {
       props.onResumeTask,
       props.onArchiveToggle,
       props.onCloneRetry,
+      props.onChainTask,
     ],
   );
 

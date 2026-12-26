@@ -159,6 +159,7 @@ export interface TaskSpec {
   routing_policy: RoutingPolicy;
   idempotency_key: string | null;
   acceptance_criteria: string[];
+  depends_on?: string[];
 }
 
 export interface TaskRecord {
@@ -184,6 +185,7 @@ export interface TaskRecord {
   updated_at: string;
   archived_at?: string | null;
   provider_lineage?: string[];
+  depends_on?: string[];
 }
 
 export interface Checkpoint {

@@ -1,5 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
-import type { RepoSummary } from "../../api/canvas";
+import type { RepoSummary, TaskConflictInfo } from "../../api/canvas";
 import type {
   LiveSessionSnapshot,
   ProjectRecord,
@@ -29,6 +29,8 @@ export interface RepoNodeData extends Record<string, unknown> {
 export interface TaskNodeData extends Record<string, unknown> {
   task: TaskRecord;
   liveSession: LiveSessionSnapshot | null;
+  conflict: TaskConflictInfo | null;
+  waitingDepCount: number;
   density: CanvasDensity;
   selected: boolean;
   dimmed: boolean;
@@ -39,6 +41,7 @@ export interface TaskNodeData extends Record<string, unknown> {
   onResumeTask: (taskId: string) => void;
   onArchiveToggle: (task: TaskRecord) => void;
   onCloneRetry: (task: TaskRecord) => void;
+  onChainTask: (task: TaskRecord) => void;
   onOpenTerminal: (path: string) => void;
   onOpenFinder: (path: string) => void;
 }
@@ -46,6 +49,7 @@ export interface TaskNodeData extends Record<string, unknown> {
 export interface ContinuityEdgeData extends Record<string, unknown> {
   state: TaskRecord["state"];
   handoffCount: number;
+  isDependency?: boolean;
   dimmed: boolean;
 }
 
@@ -106,6 +110,7 @@ export interface ComputeLayoutArgs {
   tasks: TaskRecord[];
   repoSummaries: Record<string, RepoSummary>;
   activeSessions: Record<string, LiveSessionSnapshot>;
+  taskConflicts: Record<string, TaskConflictInfo>;
   selectedProjectPath: string | null;
   selectedTaskId: string | null;
   showArchived: boolean;
@@ -128,6 +133,7 @@ export interface ComputeLayoutArgs {
     onResumeTask: (taskId: string) => void;
     onArchiveToggle: (task: TaskRecord) => void;
     onCloneRetry: (task: TaskRecord) => void;
+    onChainTask: (task: TaskRecord) => void;
   };
 }
 
@@ -140,6 +146,7 @@ export function computeCanvasLayout(args: ComputeLayoutArgs): {
     tasks,
     repoSummaries,
     activeSessions,
+    taskConflicts,
     selectedProjectPath,
     selectedTaskId,
     showArchived,
@@ -203,9 +210,45 @@ export function computeCanvasLayout(args: ComputeLayoutArgs): {
 
     const collapsed = collapsedRepos.has(normPath);
     const displayTasks = collapsed ? [] : visibleRepoTasks;
+    const taskById = new Map<string, TaskRecord>(
+      allRepoTasks.map((t) => [t.id, t]),
+    );
+    const visibleIds = new Set(displayTasks.map((t) => t.id));
+
+    const depthMemo = new Map<string, number>();
+    const computeDepth = (id: string, visiting: Set<string>): number => {
+      const cached = depthMemo.get(id);
+      if (cached !== undefined) return cached;
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      const t = taskById.get(id);
+      const visibleDeps = (t?.depends_on ?? []).filter((d) =>
+        visibleIds.has(d),
+      );
+      const d =
+        visibleDeps.length === 0
+          ? 0
+          : 1 + Math.max(...visibleDeps.map((dep) => computeDepth(dep, visiting)));
+      visiting.delete(id);
+      depthMemo.set(id, d);
+      return d;
+    };
+
+    const byCol = new Map<number, TaskRecord[]>();
+    for (const t of displayTasks) {
+      const col = computeDepth(t.id, new Set());
+      const list = byCol.get(col) ?? [];
+      list.push(t);
+      byCol.set(col, list);
+    }
+
+    const maxColCount =
+      byCol.size > 0
+        ? Math.max(...Array.from(byCol.values()).map((c) => c.length))
+        : 0;
     const stackH =
-      displayTasks.length > 0
-        ? displayTasks.length * cardH + (displayTasks.length - 1) * taskGapY
+      maxColCount > 0
+        ? maxColCount * cardH + (maxColCount - 1) * taskGapY
         : repoHeight;
     const groupH = Math.max(repoHeight, stackH);
 
@@ -244,46 +287,77 @@ export function computeCanvasLayout(args: ComputeLayoutArgs): {
       } satisfies RepoNodeData,
     });
 
-    displayTasks.forEach((task, idx) => {
-      const tId = taskNodeId(task.id);
-      const defaultTaskPos = {
-        x: taskX,
-        y: cursorY + idx * (cardH + taskGapY),
-      };
-      const taskPos = savedPositions[tId] ?? defaultTaskPos;
-      const matched = taskMatchesSearch(task, searchQuery);
+    for (const [col, colTasks] of byCol.entries()) {
+      colTasks.forEach((task, idx) => {
+        const tId = taskNodeId(task.id);
+        const defaultTaskPos = {
+          x: taskX + col * 390,
+          y: cursorY + idx * (cardH + taskGapY),
+        };
+        const taskPos = savedPositions[tId] ?? defaultTaskPos;
+        const matched = taskMatchesSearch(task, searchQuery);
+        const waitingDepCount = (task.depends_on ?? []).filter((depId) => {
+          const dep = taskById.get(depId);
+          return dep && dep.state !== "COMPLETED";
+        }).length;
 
-      nodes.push({
-        id: tId,
-        type: "taskNode",
-        position: taskPos,
-        data: {
-          task,
-          liveSession: activeSessions[task.id] ?? null,
-          density,
-          selected: selectedTaskId === task.id,
-          dimmed: !matched,
-          onSelectTask: handlers.onSelectTask,
-          onResumeTask: handlers.onResumeTask,
-          onArchiveToggle: handlers.onArchiveToggle,
-          onCloneRetry: handlers.onCloneRetry,
-          onOpenTerminal: handlers.onOpenTerminal,
-          onOpenFinder: handlers.onOpenFinder,
-        } satisfies TaskNodeData,
-      });
+        nodes.push({
+          id: tId,
+          type: "taskNode",
+          position: taskPos,
+          data: {
+            task,
+            liveSession: activeSessions[task.id] ?? null,
+            conflict: taskConflicts[task.id] ?? null,
+            waitingDepCount,
+            density,
+            selected: selectedTaskId === task.id,
+            dimmed: !matched,
+            onSelectTask: handlers.onSelectTask,
+            onResumeTask: handlers.onResumeTask,
+            onArchiveToggle: handlers.onArchiveToggle,
+            onCloneRetry: handlers.onCloneRetry,
+            onChainTask: handlers.onChainTask,
+            onOpenTerminal: handlers.onOpenTerminal,
+            onOpenFinder: handlers.onOpenFinder,
+          } satisfies TaskNodeData,
+        });
 
-      edges.push({
-        id: `edge:${rId}->${tId}`,
-        source: rId,
-        target: tId,
-        type: "continuityEdge",
-        data: {
-          state: task.state,
-          handoffCount: task.handoff_count,
-          dimmed: !matched,
-        } satisfies ContinuityEdgeData,
+        const visibleDeps = (task.depends_on ?? []).filter((d) =>
+          visibleIds.has(d),
+        );
+        if (visibleDeps.length > 0) {
+          for (const depId of visibleDeps) {
+            const srcId = taskNodeId(depId);
+            edges.push({
+              id: `edge:${srcId}->${tId}`,
+              source: srcId,
+              target: tId,
+              type: "continuityEdge",
+              data: {
+                state: task.state,
+                handoffCount: task.handoff_count,
+                isDependency: true,
+                dimmed: !matched,
+              } satisfies ContinuityEdgeData,
+            });
+          }
+        } else {
+          edges.push({
+            id: `edge:${rId}->${tId}`,
+            source: rId,
+            target: tId,
+            type: "continuityEdge",
+            data: {
+              state: task.state,
+              handoffCount: task.handoff_count,
+              isDependency: false,
+              dimmed: !matched,
+            } satisfies ContinuityEdgeData,
+          });
+        }
       });
-    });
+    }
 
     cursorY += groupH + repoGapY;
   }

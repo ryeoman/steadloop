@@ -49,6 +49,7 @@ fn make_spec(repo: &TempDir, policy: RoutingPolicy, key: Option<&str>) -> TaskSp
         routing_policy: policy,
         idempotency_key: key.map(str::to_string),
         acceptance_criteria: vec!["part1.txt and part2.txt exist".into()],
+        depends_on: vec![],
     }
 }
 
