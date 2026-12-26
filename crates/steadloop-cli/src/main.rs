@@ -1,0 +1,554 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use steadloop_api::{build_router, AddProjectRequest, ApiClient, ApiState};
+use steadloop_core::{
+    AgentRole, EffortLevel, RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec,
+};
+use steadloop_hosts::{
+    all_integrations, AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration,
+    GenericMcpIntegration, HostIntegration, InstallScope,
+};
+use steadloop_providers::{AgentProvider, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter};
+use steadloop_runtime::RuntimeEngine;
+use steadloop_storage::Storage;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "steadloop",
+    version,
+    about = "Steadloop — Agents change. Work continues."
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Manage the persistent Steadloop daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Show daemon and queue status
+    Status,
+    /// Diagnose local CLI providers, hosts, and environment
+    Doctor,
+    /// Manage execution providers
+    Providers {
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
+    /// Manage tasks
+    Tasks {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
+    /// List execution history
+    Executions {
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Manage registered projects
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    /// Install, uninstall, or validate Steadloop MCP in AI hosts
+    Integration {
+        #[command(subcommand)]
+        action: IntegrationAction,
+    },
+    /// Run the MCP STDIO server
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+    /// Launch the interactive Ratatui control center
+    Tui {
+        #[arg(long, default_value_t = 2000)]
+        refresh_ms: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Run the daemon in the foreground
+    Run,
+    /// Start the daemon in the background
+    Start,
+    /// Stop the running background daemon
+    Stop,
+    /// Check daemon health
+    Status,
+}
+
+#[derive(Subcommand)]
+enum ProviderAction {
+    List,
+    Health,
+    Enable { id: String },
+    Disable { id: String },
+}
+
+#[derive(Subcommand)]
+enum TaskAction {
+    Submit {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long, default_value = "coder")]
+        role: String,
+        #[arg(long)]
+        base_branch: Option<String>,
+        #[arg(long)]
+        wait: bool,
+    },
+    List,
+    Inspect { id: String },
+    Resume { id: String },
+    Cancel { id: String },
+}
+
+#[derive(Subcommand)]
+enum ProjectAction {
+    Add {
+        name: String,
+        path: PathBuf,
+        #[arg(long)]
+        default_branch: Option<String>,
+    },
+    List,
+    Remove { id_or_name: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HostArg {
+    ClaudeCode,
+    Antigravity,
+    Codex,
+    GenericMcp,
+    All,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScopeArg {
+    User,
+    Project,
+}
+
+impl From<ScopeArg> for InstallScope {
+    fn from(s: ScopeArg) -> Self {
+        match s {
+            ScopeArg::User => InstallScope::User,
+            ScopeArg::Project => InstallScope::Project,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum IntegrationAction {
+    Detect,
+    Install {
+        #[arg(long, value_enum, default_value_t = HostArg::All)]
+        host: HostArg,
+        #[arg(long, value_enum, default_value_t = ScopeArg::User)]
+        scope: ScopeArg,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Uninstall {
+        #[arg(long, value_enum, default_value_t = HostArg::All)]
+        host: HostArg,
+        #[arg(long, value_enum, default_value_t = ScopeArg::User)]
+        scope: ScopeArg,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Status,
+    Validate,
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    Serve,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "steadloop=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = SteadloopConfig::load_or_default()?;
+
+    match cli.command {
+        Commands::Daemon { action } => handle_daemon(&cfg, action, cli.json).await?,
+        Commands::Status => {
+            let client = make_client(&cfg)?;
+            let status = client.status().await?;
+            print_out(&status, cli.json, || {
+                println!(
+                    "Daemon ONLINE (pid {}) | tasks: {} total, {} active, {} blocked",
+                    status.pid, status.total_tasks, status.active_tasks, status.blocked_tasks
+                );
+            });
+        }
+        Commands::Doctor => handle_doctor(&cfg, cli.json).await?,
+        Commands::Providers { action } => handle_providers(&cfg, action, cli.json).await?,
+        Commands::Tasks { action } => handle_tasks(&cfg, action, cli.json).await?,
+        Commands::Executions { task } => {
+            let client = make_client(&cfg)?;
+            let execs = client.list_executions(task.as_deref()).await?;
+            print_out(&execs, cli.json, || {
+                for e in &execs {
+                    println!(
+                        "{} | {} ({}) | {:?} | {}ms",
+                        e.task_id, e.provider, e.model, e.status, e.duration_ms
+                    );
+                }
+            });
+        }
+        Commands::Project { action } => handle_project(&cfg, action, cli.json).await?,
+        Commands::Integration { action } => handle_integration(action, cli.json)?,
+        Commands::Mcp {
+            action: McpAction::Serve,
+        } => {
+            let client = make_client(&cfg)?;
+            steadloop_mcp::serve_stdio(client).await?;
+        }
+        Commands::Tui { refresh_ms } => {
+            let client = make_client(&cfg)?;
+            steadloop_tui::run_tui(client, refresh_ms).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn make_client(cfg: &SteadloopConfig) -> Result<ApiClient> {
+    let token = cfg.ensure_auth_token()?;
+    Ok(ApiClient::new(&cfg.api_bind, token))
+}
+
+fn default_providers() -> Vec<Arc<dyn AgentProvider>> {
+    vec![
+        Arc::new(ClaudeCodeAdapter::default()),
+        Arc::new(AntigravityAdapter::default()),
+        Arc::new(CodexAdapter::default()),
+    ]
+}
+
+async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bool) -> Result<()> {
+    match action {
+        DaemonAction::Run => {
+            cfg.ensure_home_dir()?;
+            let token = cfg.ensure_auth_token()?;
+            std::fs::write(&cfg.pid_file_path, std::process::id().to_string())?;
+            let storage = Storage::open(&cfg.db_path)?;
+            let engine = Arc::new(RuntimeEngine::new(cfg.clone(), storage, default_providers()));
+            let _ = engine.refresh_provider_health().await;
+            let recovered = engine.reconcile_on_startup()?;
+            if !recovered.is_empty() {
+                tracing::info!(count = recovered.len(), "reconciled orphaned tasks on startup");
+            }
+            let app = build_router(ApiState {
+                engine,
+                auth_token: token,
+            });
+            let listener = tokio::net::TcpListener::bind(&cfg.api_bind).await?;
+            tracing::info!(bind = %cfg.api_bind, "steadloopd listening");
+            axum::serve(listener, app).await?;
+        }
+        DaemonAction::Start => {
+            let client = make_client(cfg)?;
+            if client.health().await {
+                print_out(&serde_json::json!({"status": "already_running"}), json_out, || {
+                    println!("steadloopd is already running on {}", cfg.api_bind);
+                });
+                return Ok(());
+            }
+            let exe = std::env::current_exe()?;
+            let log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(cfg.home_dir.join("steadloopd.log"))?;
+            let err_file = log_file.try_clone()?;
+            std::process::Command::new(exe)
+                .args(["daemon", "run"])
+                .stdout(log_file)
+                .stderr(err_file)
+                .spawn()?;
+            for _ in 0..20 {
+                if client.health().await {
+                    print_out(&serde_json::json!({"status": "started"}), json_out, || {
+                        println!("steadloopd started on {}", cfg.api_bind);
+                    });
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            anyhow::bail!("steadloopd failed to start within timeout");
+        }
+        DaemonAction::Stop => {
+            if cfg.pid_file_path.exists() {
+                let pid = std::fs::read_to_string(&cfg.pid_file_path)?;
+                let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+                let _ = std::fs::remove_file(&cfg.pid_file_path);
+            }
+            print_out(&serde_json::json!({"status": "stopped"}), json_out, || {
+                println!("steadloopd stopped");
+            });
+        }
+        DaemonAction::Status => {
+            let client = make_client(cfg)?;
+            let healthy = client.health().await;
+            print_out(&serde_json::json!({"healthy": healthy}), json_out, || {
+                println!("steadloopd: {}", if healthy { "ONLINE" } else { "OFFLINE" });
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
+    let mut provider_reports = Vec::new();
+    for p in default_providers() {
+        provider_reports.push(p.health().await);
+    }
+    let host_reports: Vec<_> = all_integrations().into_iter().map(|h| h.detect()).collect();
+    let client = make_client(cfg)?;
+    let daemon_online = client.health().await;
+
+    let report = serde_json::json!({
+        "daemon_online": daemon_online,
+        "api_bind": cfg.api_bind,
+        "billing_mode": cfg.billing,
+        "providers": provider_reports,
+        "hosts": host_reports,
+    });
+    print_out(&report, json_out, || {
+        println!("Steadloop Doctor");
+        println!("  Daemon: {}", if daemon_online { "ONLINE" } else { "OFFLINE" });
+        println!("  Billing guard: {:?} (api_fallback={})", cfg.billing.mode, cfg.billing.allow_api_fallback);
+        for p in &provider_reports {
+            println!("  Provider {}: {:?} (installed={})", p.provider, p.state, p.installed);
+        }
+        for h in &host_reports {
+            println!("  Host {}: detected={} configured={}", h.host.as_str(), h.detected, h.integration_configured);
+        }
+    });
+    Ok(())
+}
+
+async fn handle_providers(
+    cfg: &SteadloopConfig,
+    action: ProviderAction,
+    json_out: bool,
+) -> Result<()> {
+    let client = make_client(cfg)?;
+    match action {
+        ProviderAction::List | ProviderAction::Health => {
+            let list = client.providers().await?;
+            print_out(&list, json_out, || {
+                for p in &list {
+                    println!("{} | {:?} | installed={} | disabled={}", p.provider, p.state, p.installed, p.manually_disabled);
+                }
+            });
+        }
+        ProviderAction::Enable { id } => {
+            let res = client.enable_provider(&id).await?;
+            print_out(&res, json_out, || println!("Enabled {id}"));
+        }
+        ProviderAction::Disable { id } => {
+            let res = client.disable_provider(&id).await?;
+            print_out(&res, json_out, || println!("Disabled {id}"));
+        }
+    }
+    Ok(())
+}
+
+async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool) -> Result<()> {
+    let client = make_client(cfg)?;
+    match action {
+        TaskAction::Submit {
+            title,
+            prompt,
+            repo,
+            role,
+            base_branch,
+            wait,
+        } => {
+            let parsed_role = serde_json::from_value(serde_json::json!(role)).unwrap_or(AgentRole::Coder);
+            let spec = TaskSpec {
+                title,
+                prompt,
+                role: parsed_role,
+                complexity: TaskComplexity::Medium,
+                effort: EffortLevel::Medium,
+                repo_path: std::fs::canonicalize(&repo).unwrap_or(repo),
+                base_branch,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+            };
+            let mut task = client.submit_task(&spec).await?;
+            if wait {
+                task = client.wait_task(task.id.as_str()).await?;
+            }
+            print_out(&task, json_out, || {
+                println!("Task {} | {} | state={}", task.id, task.title, task.state);
+            });
+        }
+        TaskAction::List => {
+            let tasks = client.list_tasks().await?;
+            print_out(&tasks, json_out, || {
+                for t in &tasks {
+                    println!("{} | {} | {} | provider={:?}", t.id, t.title, t.state, t.assigned_provider);
+                }
+            });
+        }
+        TaskAction::Inspect { id } => {
+            let detail = client.get_task(&id).await?;
+            print_out(&detail, json_out, || {
+                println!("Task {} ({})", detail.task.id, detail.task.state);
+                println!("  Provider: {:?} ({:?})", detail.task.assigned_provider, detail.task.assigned_model);
+                if let Some(ref wt) = detail.task.worktree_path {
+                    println!("  Worktree: {}", wt.display());
+                }
+            });
+        }
+        TaskAction::Resume { id } => {
+            let task = client.resume_task(&id).await?;
+            print_out(&task, json_out, || println!("Resumed {}", task.id));
+        }
+        TaskAction::Cancel { id } => {
+            let task = client.cancel_task(&id).await?;
+            print_out(&task, json_out, || println!("Cancelled {}", task.id));
+        }
+    }
+    Ok(())
+}
+
+async fn handle_project(cfg: &SteadloopConfig, action: ProjectAction, json_out: bool) -> Result<()> {
+    let client = make_client(cfg)?;
+    match action {
+        ProjectAction::Add {
+            name,
+            path,
+            default_branch,
+        } => {
+            let proj = client
+                .add_project(&AddProjectRequest {
+                    name,
+                    repo_path: std::fs::canonicalize(&path).unwrap_or(path),
+                    default_branch,
+                })
+                .await?;
+            print_out(&proj, json_out, || println!("Added project {} ({})", proj.name, proj.id));
+        }
+        ProjectAction::List => {
+            let list = client.list_projects().await?;
+            print_out(&list, json_out, || {
+                for p in &list {
+                    println!("{} | {} | {}", p.id, p.name, p.repo_path.display());
+                }
+            });
+        }
+        ProjectAction::Remove { id_or_name } => {
+            let res = client.remove_project(&id_or_name).await?;
+            print_out(&res, json_out, || println!("Removed: {}", res["removed"]));
+        }
+    }
+    Ok(())
+}
+
+fn select_hosts(host: HostArg) -> Vec<Box<dyn HostIntegration>> {
+    match host {
+        HostArg::ClaudeCode => vec![Box::new(ClaudeCodeIntegration)],
+        HostArg::Antigravity => vec![Box::new(AntigravityIntegration)],
+        HostArg::Codex => vec![Box::new(CodexIntegration)],
+        HostArg::GenericMcp => vec![Box::new(GenericMcpIntegration)],
+        HostArg::All => all_integrations(),
+    }
+}
+
+fn handle_integration(action: IntegrationAction, json_out: bool) -> Result<()> {
+    let bin = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "steadloop".to_string());
+
+    match action {
+        IntegrationAction::Detect | IntegrationAction::Status | IntegrationAction::Validate => {
+            let statuses: Vec<_> = all_integrations().into_iter().map(|h| h.detect()).collect();
+            print_out(&statuses, json_out, || {
+                for s in &statuses {
+                    println!(
+                        "{} | detected={} | configured={}",
+                        s.host.as_str(),
+                        s.detected,
+                        s.integration_configured
+                    );
+                }
+            });
+        }
+        IntegrationAction::Install {
+            host,
+            scope,
+            dry_run,
+        } => {
+            let mut receipts = Vec::new();
+            for h in select_hosts(host) {
+                if matches!(host, HostArg::All) && !h.detect().detected {
+                    continue;
+                }
+                receipts.push(h.install(&bin, scope.into(), dry_run)?);
+            }
+            print_out(&receipts, json_out, || {
+                for r in &receipts {
+                    println!("{}: {}", r.host.as_str(), r.command_executed);
+                }
+            });
+        }
+        IntegrationAction::Uninstall {
+            host,
+            scope,
+            dry_run,
+        } => {
+            let mut receipts = Vec::new();
+            for h in select_hosts(host) {
+                if matches!(host, HostArg::All) && !h.detect().detected {
+                    continue;
+                }
+                receipts.push(h.uninstall(scope.into(), dry_run)?);
+            }
+            print_out(&receipts, json_out, || {
+                for r in &receipts {
+                    println!("{}: {}", r.host.as_str(), r.command_executed);
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
+fn print_out<T: serde::Serialize>(val: &T, json_out: bool, text_fn: impl FnOnce()) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(val).unwrap());
+    } else {
+        text_fn();
+    }
+}

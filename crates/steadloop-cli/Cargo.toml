@@ -1,0 +1,27 @@
+[package]
+name = "steadloop-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "steadloop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+steadloop-api = { path = "../steadloop-api" }
+steadloop-core = { path = "../steadloop-core" }
+steadloop-hosts = { path = "../steadloop-hosts" }
+steadloop-mcp = { path = "../steadloop-mcp" }
+steadloop-providers = { path = "../steadloop-providers" }
+steadloop-runtime = { path = "../steadloop-runtime" }
+steadloop-storage = { path = "../steadloop-storage" }
+steadloop-tui = { path = "../steadloop-tui" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
