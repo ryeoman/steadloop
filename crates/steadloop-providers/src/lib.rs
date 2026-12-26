@@ -1,15 +1,15 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use steadloop_core::{
-    AgentResult, BillingPolicy, EffortLevel, ExecutionId, ExecutionStatus, FailureKind,
-    ProviderHealthRecord, ProviderId, ProviderState, Result, SteadloopError, TaskId, AgentRole,
-};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use steadloop_core::{
+    AgentResult, AgentRole, BillingPolicy, EffortLevel, ExecutionId, ExecutionStatus, FailureKind,
+    ProviderHealthRecord, ProviderId, ProviderState, Result, SteadloopError, TaskId,
+};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -59,7 +59,10 @@ pub fn check_recursion_guard(req: &ExecutionRequest) -> Result<()> {
 }
 
 pub fn apply_billing_and_recursion_env(cmd: &mut Command, req: &ExecutionRequest) {
-    cmd.env("STEADLOOP_DELEGATION_DEPTH", (req.delegation_depth + 1).to_string());
+    cmd.env(
+        "STEADLOOP_DELEGATION_DEPTH",
+        (req.delegation_depth + 1).to_string(),
+    );
     if !req.billing_policy.allow_api_fallback {
         // Strictly enforce subscription-only billing by stripping pay-per-token API keys.
         cmd.env_remove("ANTHROPIC_API_KEY");
@@ -117,7 +120,9 @@ async fn run_command_with_cancel(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(Option<i32>, String, String, bool)> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(|e| SteadloopError::Provider(e.to_string()))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| SteadloopError::Provider(e.to_string()))?;
 
     tokio::select! {
         res = tokio::time::timeout(timeout, child.wait_with_output()) => {
@@ -223,7 +228,8 @@ impl AgentProvider for ClaudeCodeAdapter {
         check_recursion_guard(&req)?;
         let started = Instant::now();
 
-        let empty_mcp = req.worktree_path.join(".steadloop-empty-mcp.json");
+        let empty_mcp =
+            std::env::temp_dir().join(format!("steadloop-empty-mcp-{}.json", req.execution_id));
         let _ = std::fs::write(&empty_mcp, r#"{"mcpServers":{}}"#);
 
         let mut cmd = Command::new(&self.binary);
@@ -240,6 +246,7 @@ impl AgentProvider for ClaudeCodeAdapter {
 
         let (code, stdout, stderr, timed_out) =
             run_command_with_cancel(cmd, req.timeout, cancel_rx).await?;
+        let _ = std::fs::remove_file(&empty_mcp);
         let duration_ms = started.elapsed().as_millis() as u64;
 
         if timed_out {
@@ -339,18 +346,17 @@ impl AgentProvider for AntigravityAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(vec![
-            ModelInfo {
-                id: "Gemini Neon".to_string(),
-                display_name: "Gemini Neon".to_string(),
-                provider: self.id(),
-            },
-            ModelInfo {
-                id: "Gemini Helium".to_string(),
-                display_name: "Gemini Helium".to_string(),
-                provider: self.id(),
-            },
-        ])
+        let out = Command::new(&self.binary)
+            .arg("models")
+            .output()
+            .await;
+        match out {
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                Ok(parse_agy_models_output(&stdout, self.id()))
+            }
+            _ => Ok(vec![]),
+        }
     }
 
     async fn execute(
@@ -639,15 +645,15 @@ impl AgentProvider for MockProvider {
         check_recursion_guard(&req)?;
         self.seen_prompts.lock().unwrap().push(req.prompt.clone());
 
-        let behavior = self
-            .behaviors
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or(MockBehavior::Succeed {
-                output: "mock ok".to_string(),
-                files_to_write: vec![],
-            });
+        let behavior =
+            self.behaviors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(MockBehavior::Succeed {
+                    output: "mock ok".to_string(),
+                    files_to_write: vec![],
+                });
 
         let write_files = |files: &[(String, String)], base: &Path| -> Vec<PathBuf> {
             let mut out = Vec::new();
@@ -706,6 +712,25 @@ impl AgentProvider for MockProvider {
     }
 }
 
+pub fn parse_agy_models_output(stdout: &str, provider: ProviderId) -> Vec<ModelInfo> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (id, display_name) = line.split_once('\t')?;
+            let id = id.trim();
+            let display_name = display_name.trim();
+            if id.is_empty() || display_name.is_empty() {
+                return None;
+            }
+            Some(ModelInfo {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                provider: provider.clone(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +749,15 @@ mod tests {
             classify_cli_failure(Some(1), "billing_error: insufficient_quota"),
             FailureKind::BillingError
         );
+    }
+
+    #[test]
+    fn parses_agy_models_cli_output() {
+        let sample = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-helium-medium\tGemini Helium (Medium)\n";
+        let models = parse_agy_models_output(sample, ProviderId::Antigravity);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].display_name, "Gemini Neon (High)");
+        assert_eq!(models[1].id, "gemini-helium-medium");
     }
 }

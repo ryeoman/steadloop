@@ -124,7 +124,10 @@ impl TaskState {
             (Pending, Planning | Assigned | Cancelled | Blocked)
                 | (Planning, Assigned | Cancelled | Blocked | Failed)
                 | (Assigned, Running | Handoff | Cancelled | Blocked | Failed)
-                | (Running, Checkpointing | ReviewRequired | Cancelled | Failed | Blocked)
+                | (
+                    Running,
+                    Checkpointing | ReviewRequired | Cancelled | Failed | Blocked
+                )
                 | (Checkpointing, Handoff | Blocked | Failed | Cancelled)
                 | (Handoff, Assigned | Blocked | Cancelled | Failed)
                 | (Blocked, Pending | Handoff | Cancelled | Failed)
@@ -301,7 +304,9 @@ impl ProviderHealthRecord {
         match self.state {
             ProviderState::Available | ProviderState::Degraded => true,
             ProviderState::RateLimited => self.cooldown_until.is_some_and(|until| now >= until),
-            ProviderState::AuthRequired | ProviderState::Unavailable | ProviderState::Unknown => false,
+            ProviderState::AuthRequired | ProviderState::Unavailable | ProviderState::Unknown => {
+                false
+            }
         }
     }
 }

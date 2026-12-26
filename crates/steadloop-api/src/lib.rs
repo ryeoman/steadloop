@@ -1,20 +1,20 @@
 use axum::{
+    Json, Router,
     extract::{Path, Query, Request, State},
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, post},
-    Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
 use steadloop_core::{
     Checkpoint, ExecutionRecord, ProjectRecord, ProviderHealthRecord, ProviderId, Result,
     SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
 };
 use steadloop_runtime::RuntimeEngine;
 use steadloop_worktree::WorktreeSnapshot;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -68,13 +68,22 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/cancel", post(handle_cancel_task))
         .route("/tasks/{id}/wait", post(handle_wait_task))
         .route("/executions", get(handle_executions))
-        .route("/projects", get(handle_list_projects).post(handle_add_project))
+        .route(
+            "/projects",
+            get(handle_list_projects).post(handle_add_project),
+        )
         .route("/projects/{id}", delete(handle_remove_project))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .with_state(state.clone());
 
     Router::new()
-        .route("/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
+        .route(
+            "/health",
+            get(|| async { Json(serde_json::json!({"ok": true})) }),
+        )
         .merge(protected)
 }
 
@@ -117,9 +126,17 @@ async fn handle_status(
     let tasks = state.engine.storage.list_tasks(None).map_err(map_err)?;
     let active_tasks = tasks
         .iter()
-        .filter(|t| matches!(t.state, TaskState::Running | TaskState::Assigned | TaskState::Handoff))
+        .filter(|t| {
+            matches!(
+                t.state,
+                TaskState::Running | TaskState::Assigned | TaskState::Handoff
+            )
+        })
         .count();
-    let blocked_tasks = tasks.iter().filter(|t| t.state == TaskState::Blocked).count();
+    let blocked_tasks = tasks
+        .iter()
+        .filter(|t| t.state == TaskState::Blocked)
+        .count();
     Ok(Json(DaemonStatus {
         healthy: true,
         pid: std::process::id(),
@@ -133,7 +150,11 @@ async fn handle_status(
 async fn handle_providers(
     State(state): State<ApiState>,
 ) -> std::result::Result<Json<Vec<ProviderHealthRecord>>, (StatusCode, String)> {
-    let providers = state.engine.refresh_provider_health().await.map_err(map_err)?;
+    let providers = state
+        .engine
+        .refresh_provider_health()
+        .await
+        .map_err(map_err)?;
     Ok(Json(providers))
 }
 
@@ -142,7 +163,10 @@ async fn handle_provider_enable(
     Path(id): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let pid = ProviderId::parse(&id);
-    state.engine.set_provider_disabled(&pid, false).map_err(map_err)?;
+    state
+        .engine
+        .set_provider_disabled(&pid, false)
+        .map_err(map_err)?;
     let _ = state.engine.refresh_provider_health().await;
     Ok(Json(serde_json::json!({"ok": true, "provider": pid})))
 }
@@ -152,7 +176,10 @@ async fn handle_provider_disable(
     Path(id): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let pid = ProviderId::parse(&id);
-    state.engine.set_provider_disabled(&pid, true).map_err(map_err)?;
+    state
+        .engine
+        .set_provider_disabled(&pid, true)
+        .map_err(map_err)?;
     Ok(Json(serde_json::json!({"ok": true, "provider": pid})))
 }
 
@@ -185,7 +212,11 @@ async fn handle_get_task(
 ) -> std::result::Result<Json<TaskDetailResponse>, (StatusCode, String)> {
     let tid = TaskId::from_string(id);
     let task = state.engine.storage.get_task(&tid).map_err(map_err)?;
-    let latest_checkpoint = state.engine.storage.latest_checkpoint(&tid).map_err(map_err)?;
+    let latest_checkpoint = state
+        .engine
+        .storage
+        .latest_checkpoint(&tid)
+        .map_err(map_err)?;
     let worktree_snapshot = task
         .worktree_path
         .as_ref()

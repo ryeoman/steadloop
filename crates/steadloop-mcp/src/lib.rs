@@ -1,10 +1,8 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use steadloop_api::ApiClient;
-use steadloop_core::{
-    AgentRole, EffortLevel, Result, RoutingPolicy, TaskComplexity, TaskSpec,
-};
+use serde_json::{Value, json};
 use std::path::PathBuf;
+use steadloop_api::ApiClient;
+use steadloop_core::{AgentRole, EffortLevel, Result, RoutingPolicy, TaskComplexity, TaskSpec};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Debug, Deserialize)]
@@ -240,13 +238,13 @@ pub async fn serve_stdio(client: ApiClient) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            if let Some(resp) = handle_rpc(&client, req).await {
-                let encoded = serde_json::to_string(&resp).unwrap();
-                stdout.write_all(encoded.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
-            }
+        if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed)
+            && let Some(resp) = handle_rpc(&client, req).await
+        {
+            let encoded = serde_json::to_string(&resp).unwrap();
+            stdout.write_all(encoded.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
         }
     }
     Ok(())

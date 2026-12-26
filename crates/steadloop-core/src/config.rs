@@ -1,8 +1,16 @@
 use crate::error::{Result, SteadloopError};
 use crate::models::{BillingPolicy, RoutingPolicy};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProfileConfig {
+    pub high_reasoning: Option<String>,
+    pub default_model: Option<String>,
+    pub fast: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteadloopConfig {
@@ -19,6 +27,8 @@ pub struct SteadloopConfig {
     pub rate_limit_cooldown_secs: u64,
     pub lease_duration_secs: u64,
     pub execution_timeout_secs: u64,
+    #[serde(default)]
+    pub models: HashMap<String, ModelProfileConfig>,
 }
 
 impl SteadloopConfig {
@@ -48,6 +58,7 @@ impl SteadloopConfig {
             rate_limit_cooldown_secs: 300,
             lease_duration_secs: 600,
             execution_timeout_secs: 900,
+            models: HashMap::new(),
         }
     }
 
@@ -70,7 +81,9 @@ impl SteadloopConfig {
     pub fn ensure_auth_token(&self) -> Result<String> {
         self.ensure_home_dir()?;
         if self.auth_token_path.exists() {
-            let token = fs::read_to_string(&self.auth_token_path)?.trim().to_string();
+            let token = fs::read_to_string(&self.auth_token_path)?
+                .trim()
+                .to_string();
             if !token.is_empty() {
                 return Ok(token);
             }

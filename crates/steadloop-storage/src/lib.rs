@@ -1,12 +1,12 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
-use steadloop_core::{
-    Checkpoint, CheckpointId, ExecutionId, ExecutionRecord,
-    ProjectId, ProjectRecord, ProviderHealthRecord, ProviderId, Result,
-    SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
-};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use steadloop_core::{
+    Checkpoint, CheckpointId, ExecutionId, ExecutionRecord, ProjectId, ProjectRecord,
+    ProviderHealthRecord, ProviderId, Result, SteadloopError, TaskId, TaskRecord, TaskSpec,
+    TaskState,
+};
 
 #[derive(Clone)]
 pub struct Storage {
@@ -145,10 +145,10 @@ impl Storage {
 
     pub fn create_task(&self, spec: &TaskSpec) -> Result<TaskRecord> {
         let mut conn = self.lock()?;
-        if let Some(ref key) = spec.idempotency_key {
-            if let Some(existing) = Self::get_task_by_idempotency_key_inner(&conn, key)? {
-                return Ok(existing);
-            }
+        if let Some(ref key) = spec.idempotency_key
+            && let Some(existing) = Self::get_task_by_idempotency_key_inner(&conn, key)?
+        {
+            return Ok(existing);
         }
 
         let now = Utc::now();
@@ -297,6 +297,7 @@ impl Storage {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn transition_task(
         &self,
         id: &TaskId,
@@ -374,13 +375,7 @@ impl Storage {
     }
 
     /// Atomically acquire a single-owner execution lease for a task.
-    pub fn acquire_lease(
-        &self,
-        id: &TaskId,
-        owner: &str,
-        pid: u32,
-        ttl_secs: u64,
-    ) -> Result<()> {
+    pub fn acquire_lease(&self, id: &TaskId, owner: &str, pid: u32, ttl_secs: u64) -> Result<()> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction()
@@ -401,14 +396,14 @@ impl Storage {
             return Err(SteadloopError::NotFound(format!("task {id}")));
         };
 
-        if let (Some(o), Some(exp_str)) = (cur_owner, cur_exp) {
-            if let Ok(exp_dt) = DateTime::parse_from_rfc3339(&exp_str) {
-                if exp_dt.with_timezone(&Utc) > now && o != owner {
-                    return Err(SteadloopError::Conflict(format!(
-                        "task {id} already leased by {o} until {exp_str}"
-                    )));
-                }
-            }
+        if let (Some(o), Some(exp_str)) = (cur_owner, cur_exp)
+            && let Ok(exp_dt) = DateTime::parse_from_rfc3339(&exp_str)
+            && exp_dt.with_timezone(&Utc) > now
+            && o != owner
+        {
+            return Err(SteadloopError::Conflict(format!(
+                "task {id} already leased by {o} until {exp_str}"
+            )));
         }
 
         tx.execute(
@@ -473,7 +468,8 @@ impl Storage {
                 serde_json::to_string(&exec.provider).unwrap(),
                 exec.model,
                 serde_json::to_string(&exec.status).unwrap(),
-                exec.failure_kind.map(|f| serde_json::to_string(&f).unwrap()),
+                exec.failure_kind
+                    .map(|f| serde_json::to_string(&f).unwrap()),
                 exec.output,
                 serde_json::to_string(&exec.changed_files).unwrap(),
                 exec.duration_ms as i64,
@@ -590,7 +586,10 @@ impl Storage {
         Ok(())
     }
 
-    pub fn get_provider_health(&self, provider: &ProviderId) -> Result<Option<ProviderHealthRecord>> {
+    pub fn get_provider_health(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Option<ProviderHealthRecord>> {
         let conn = self.lock()?;
         let p_str = serde_json::to_string(provider).unwrap();
         conn.query_row(
@@ -852,7 +851,9 @@ mod tests {
         assert_eq!(t1.id, t2.id);
 
         store.acquire_lease(&t1.id, "worker-a", 100, 60).unwrap();
-        let err = store.acquire_lease(&t1.id, "worker-b", 101, 60).unwrap_err();
+        let err = store
+            .acquire_lease(&t1.id, "worker-b", 101, 60)
+            .unwrap_err();
         assert!(matches!(err, SteadloopError::Conflict(_)));
 
         store.release_lease(&t1.id, "worker-a").unwrap();

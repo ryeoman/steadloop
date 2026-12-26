@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use steadloop_core::{Result, SteadloopError};
 use std::process::{Command, Stdio};
+use steadloop_core::{Result, SteadloopError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -193,7 +193,15 @@ impl HostIntegration for AntigravityIntegration {
         _scope: InstallScope,
         dry_run: bool,
     ) -> Result<InstallReceipt> {
-        let args = ["mcp", "add", "steadloop", "--", steadloop_bin, "mcp", "serve"];
+        let args = [
+            "mcp",
+            "add",
+            "steadloop",
+            "--",
+            steadloop_bin,
+            "mcp",
+            "serve",
+        ];
         let cmd_str = run_host_cmd("agy", &args, dry_run)?;
         Ok(InstallReceipt {
             host: self.kind(),
@@ -241,7 +249,15 @@ impl HostIntegration for CodexIntegration {
         _scope: InstallScope,
         dry_run: bool,
     ) -> Result<InstallReceipt> {
-        let args = ["mcp", "add", "steadloop", "--", steadloop_bin, "mcp", "serve"];
+        let args = [
+            "mcp",
+            "add",
+            "steadloop",
+            "--",
+            steadloop_bin,
+            "mcp",
+            "serve",
+        ];
         let cmd_str = run_host_cmd("codex", &args, dry_run)?;
         Ok(InstallReceipt {
             host: self.kind(),

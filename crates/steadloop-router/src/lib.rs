@@ -1,21 +1,28 @@
 use chrono::Utc;
 use steadloop_core::{
-    AgentRole, ProviderHealthRecord, ProviderId, Result, RoutingPolicy, SteadloopError,
-    TaskComplexity, TaskRecord,
+    AgentRole, ModelProfileConfig, ProviderHealthRecord, ProviderId, Result, RoutingPolicy,
+    SteadloopError, TaskComplexity, TaskRecord,
 };
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct RouteDecision {
     pub provider: ProviderId,
-    pub model: String,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct TaskRouter;
+pub struct TaskRouter {
+    models: HashMap<String, ModelProfileConfig>,
+}
 
 impl TaskRouter {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_models(models: HashMap<String, ModelProfileConfig>) -> Self {
+        Self { models }
     }
 
     pub fn select_provider(
@@ -90,22 +97,25 @@ impl TaskRouter {
         provider: &ProviderId,
         role: AgentRole,
         complexity: TaskComplexity,
-    ) -> String {
-        match provider {
-            ProviderId::ClaudeCode => match (role, complexity) {
-                (AgentRole::Architect | AgentRole::Planner | AgentRole::Debugger, _)
-                | (_, TaskComplexity::High) => "opus".to_string(),
-                (_, TaskComplexity::Low) => "haiku".to_string(),
-                _ => "sonnet".to_string(),
-            },
-            ProviderId::Antigravity => match (role, complexity) {
-                (AgentRole::Architect | AgentRole::Planner | AgentRole::Reviewer, _)
-                | (_, TaskComplexity::High) => "Gemini Neon".to_string(),
-                _ => "Gemini Helium".to_string(),
-            },
-            ProviderId::Codex => "o3".to_string(),
-            ProviderId::Custom(name) => format!("{name}-default"),
+    ) -> Option<String> {
+        let profile = self.models.get(provider.as_str())?;
+        if matches!(
+            role,
+            AgentRole::Architect | AgentRole::Planner | AgentRole::Debugger | AgentRole::Reviewer
+        ) || complexity == TaskComplexity::High
+        {
+            return profile
+                .high_reasoning
+                .clone()
+                .or_else(|| profile.default_model.clone());
         }
+        if complexity == TaskComplexity::Low {
+            return profile
+                .fast
+                .clone()
+                .or_else(|| profile.default_model.clone());
+        }
+        profile.default_model.clone()
     }
 }
 
@@ -115,14 +125,14 @@ mod tests {
     use steadloop_core::{EffortLevel, ProviderState, TaskId, TaskState};
     use std::path::PathBuf;
 
-    fn dummy_task(role: AgentRole, policy: RoutingPolicy) -> TaskRecord {
+    fn dummy_task(role: AgentRole, complexity: TaskComplexity, policy: RoutingPolicy) -> TaskRecord {
         let now = Utc::now();
         TaskRecord {
             id: TaskId::new(),
             title: "t".into(),
             prompt: "p".into(),
             role,
-            complexity: TaskComplexity::Medium,
+            complexity,
             effort: EffortLevel::Medium,
             repo_path: PathBuf::from("."),
             base_branch: None,
@@ -146,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_single_available_provider() {
+    fn falls_back_to_single_available_provider_and_omits_unconfigured_model() {
         let router = TaskRouter::new();
         let mut claude = ProviderHealthRecord::unknown(ProviderId::ClaudeCode);
         claude.state = ProviderState::RateLimited;
@@ -155,8 +165,60 @@ mod tests {
         let mut agy = ProviderHealthRecord::unknown(ProviderId::Antigravity);
         agy.state = ProviderState::Available;
 
-        let task = dummy_task(AgentRole::Architect, RoutingPolicy::PreferClaude);
+        let task = dummy_task(
+            AgentRole::Architect,
+            TaskComplexity::Medium,
+            RoutingPolicy::PreferClaude,
+        );
         let decision = router.select_provider(&task, &[claude, agy], &[]).unwrap();
         assert_eq!(decision.provider, ProviderId::Antigravity);
+        assert_eq!(decision.model, None);
+    }
+
+    #[test]
+    fn resolves_configured_model_profile_by_role_and_complexity() {
+        let mut models = HashMap::new();
+        models.insert(
+            "antigravity".to_string(),
+            ModelProfileConfig {
+                high_reasoning: Some("custom-high".into()),
+                default_model: Some("custom-default".into()),
+                fast: Some("custom-fast".into()),
+            },
+        );
+        let router = TaskRouter::with_models(models);
+
+        assert_eq!(
+            router.select_model(
+                &ProviderId::Antigravity,
+                AgentRole::Planner,
+                TaskComplexity::Medium
+            ),
+            Some("custom-high".into())
+        );
+        assert_eq!(
+            router.select_model(
+                &ProviderId::Antigravity,
+                AgentRole::Coder,
+                TaskComplexity::Medium
+            ),
+            Some("custom-default".into())
+        );
+        assert_eq!(
+            router.select_model(
+                &ProviderId::Antigravity,
+                AgentRole::Coder,
+                TaskComplexity::Low
+            ),
+            Some("custom-fast".into())
+        );
+        assert_eq!(
+            router.select_model(
+                &ProviderId::ClaudeCode,
+                AgentRole::Coder,
+                TaskComplexity::Medium
+            ),
+            None
+        );
     }
 }

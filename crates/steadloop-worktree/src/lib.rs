@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use steadloop_core::{Result, SteadloopError, TaskId};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use steadloop_core::{Result, SteadloopError, TaskId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeInfo {

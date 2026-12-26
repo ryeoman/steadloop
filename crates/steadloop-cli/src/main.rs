@@ -1,18 +1,18 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use steadloop_api::{build_router, AddProjectRequest, ApiClient, ApiState};
+use std::path::PathBuf;
+use std::sync::Arc;
+use steadloop_api::{AddProjectRequest, ApiClient, ApiState, build_router};
 use steadloop_core::{
     AgentRole, EffortLevel, RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec,
 };
 use steadloop_hosts::{
-    all_integrations, AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration,
-    GenericMcpIntegration, HostIntegration, InstallScope,
+    AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration, GenericMcpIntegration,
+    HostIntegration, InstallScope, all_integrations,
 };
 use steadloop_providers::{AgentProvider, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter};
 use steadloop_runtime::RuntimeEngine;
 use steadloop_storage::Storage;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -86,6 +86,16 @@ enum DaemonAction {
     Stop,
     /// Check daemon health
     Status,
+    /// Install launchd (macOS) or systemd user service (Linux)
+    Install {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Uninstall launchd or systemd user service
+    Uninstall {
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -113,9 +123,15 @@ enum TaskAction {
         wait: bool,
     },
     List,
-    Inspect { id: String },
-    Resume { id: String },
-    Cancel { id: String },
+    Inspect {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -127,7 +143,9 @@ enum ProjectAction {
         default_branch: Option<String>,
     },
     List,
-    Remove { id_or_name: String },
+    Remove {
+        id_or_name: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -259,11 +277,18 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
             let token = cfg.ensure_auth_token()?;
             std::fs::write(&cfg.pid_file_path, std::process::id().to_string())?;
             let storage = Storage::open(&cfg.db_path)?;
-            let engine = Arc::new(RuntimeEngine::new(cfg.clone(), storage, default_providers()));
+            let engine = Arc::new(RuntimeEngine::new(
+                cfg.clone(),
+                storage,
+                default_providers(),
+            ));
             let _ = engine.refresh_provider_health().await;
             let recovered = engine.reconcile_on_startup()?;
             if !recovered.is_empty() {
-                tracing::info!(count = recovered.len(), "reconciled orphaned tasks on startup");
+                tracing::info!(
+                    count = recovered.len(),
+                    "reconciled orphaned tasks on startup"
+                );
             }
             let app = build_router(ApiState {
                 engine,
@@ -276,9 +301,13 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
         DaemonAction::Start => {
             let client = make_client(cfg)?;
             if client.health().await {
-                print_out(&serde_json::json!({"status": "already_running"}), json_out, || {
-                    println!("steadloopd is already running on {}", cfg.api_bind);
-                });
+                print_out(
+                    &serde_json::json!({"status": "already_running"}),
+                    json_out,
+                    || {
+                        println!("steadloopd is already running on {}", cfg.api_bind);
+                    },
+                );
                 return Ok(());
             }
             let exe = std::env::current_exe()?;
@@ -320,6 +349,79 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
                 println!("steadloopd: {}", if healthy { "ONLINE" } else { "OFFLINE" });
             });
         }
+        DaemonAction::Install { dry_run } => {
+            let bin = std::env::current_exe()?.to_string_lossy().to_string();
+            let home_env = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            let home = PathBuf::from(&home_env);
+
+            if cfg!(target_os = "macos") {
+                let plist_path = home.join("Library/LaunchAgents/dev.steadloop.daemon.plist");
+                let content = render_launchd_plist(&bin, &cfg.home_dir);
+                if !dry_run {
+                    if let Some(p) = plist_path.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&plist_path, &content)?;
+                    let _ = std::process::Command::new("launchctl")
+                        .args(["load", "-w"])
+                        .arg(&plist_path)
+                        .status();
+                }
+                print_out(
+                    &serde_json::json!({"service_path": plist_path, "dry_run": dry_run, "content": content}),
+                    json_out,
+                    || println!("launchd plist ({}):\n{}", plist_path.display(), content),
+                );
+            } else {
+                let unit_path = home.join(".config/systemd/user/steadloopd.service");
+                let content = render_systemd_unit(&bin, &cfg.home_dir);
+                if !dry_run {
+                    if let Some(p) = unit_path.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&unit_path, &content)?;
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["--user", "daemon-reload"])
+                        .status();
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["--user", "enable", "--now", "steadloopd.service"])
+                        .status();
+                }
+                print_out(
+                    &serde_json::json!({"service_path": unit_path, "dry_run": dry_run, "content": content}),
+                    json_out,
+                    || println!("systemd unit ({}):\n{}", unit_path.display(), content),
+                );
+            }
+        }
+        DaemonAction::Uninstall { dry_run } => {
+            let home_env = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            let home = PathBuf::from(&home_env);
+            let service_path = if cfg!(target_os = "macos") {
+                home.join("Library/LaunchAgents/dev.steadloop.daemon.plist")
+            } else {
+                home.join(".config/systemd/user/steadloopd.service")
+            };
+
+            if !dry_run && service_path.exists() {
+                if cfg!(target_os = "macos") {
+                    let _ = std::process::Command::new("launchctl")
+                        .args(["unload", "-w"])
+                        .arg(&service_path)
+                        .status();
+                } else {
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["--user", "disable", "--now", "steadloopd.service"])
+                        .status();
+                }
+                let _ = std::fs::remove_file(&service_path);
+            }
+            print_out(
+                &serde_json::json!({"removed": service_path, "dry_run": dry_run}),
+                json_out,
+                || println!("Uninstalled daemon service at {}", service_path.display()),
+            );
+        }
     }
     Ok(())
 }
@@ -342,13 +444,27 @@ async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
     });
     print_out(&report, json_out, || {
         println!("Steadloop Doctor");
-        println!("  Daemon: {}", if daemon_online { "ONLINE" } else { "OFFLINE" });
-        println!("  Billing guard: {:?} (api_fallback={})", cfg.billing.mode, cfg.billing.allow_api_fallback);
+        println!(
+            "  Daemon: {}",
+            if daemon_online { "ONLINE" } else { "OFFLINE" }
+        );
+        println!(
+            "  Billing guard: {:?} (api_fallback={})",
+            cfg.billing.mode, cfg.billing.allow_api_fallback
+        );
         for p in &provider_reports {
-            println!("  Provider {}: {:?} (installed={})", p.provider, p.state, p.installed);
+            println!(
+                "  Provider {}: {:?} (installed={})",
+                p.provider, p.state, p.installed
+            );
         }
         for h in &host_reports {
-            println!("  Host {}: detected={} configured={}", h.host.as_str(), h.detected, h.integration_configured);
+            println!(
+                "  Host {}: detected={} configured={}",
+                h.host.as_str(),
+                h.detected,
+                h.integration_configured
+            );
         }
     });
     Ok(())
@@ -365,7 +481,10 @@ async fn handle_providers(
             let list = client.providers().await?;
             print_out(&list, json_out, || {
                 for p in &list {
-                    println!("{} | {:?} | installed={} | disabled={}", p.provider, p.state, p.installed, p.manually_disabled);
+                    println!(
+                        "{} | {:?} | installed={} | disabled={}",
+                        p.provider, p.state, p.installed, p.manually_disabled
+                    );
                 }
             });
         }
@@ -392,7 +511,8 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
             base_branch,
             wait,
         } => {
-            let parsed_role = serde_json::from_value(serde_json::json!(role)).unwrap_or(AgentRole::Coder);
+            let parsed_role =
+                serde_json::from_value(serde_json::json!(role)).unwrap_or(AgentRole::Coder);
             let spec = TaskSpec {
                 title,
                 prompt,
@@ -417,7 +537,10 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
             let tasks = client.list_tasks().await?;
             print_out(&tasks, json_out, || {
                 for t in &tasks {
-                    println!("{} | {} | {} | provider={:?}", t.id, t.title, t.state, t.assigned_provider);
+                    println!(
+                        "{} | {} | {} | provider={:?}",
+                        t.id, t.title, t.state, t.assigned_provider
+                    );
                 }
             });
         }
@@ -425,7 +548,10 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
             let detail = client.get_task(&id).await?;
             print_out(&detail, json_out, || {
                 println!("Task {} ({})", detail.task.id, detail.task.state);
-                println!("  Provider: {:?} ({:?})", detail.task.assigned_provider, detail.task.assigned_model);
+                println!(
+                    "  Provider: {:?} ({:?})",
+                    detail.task.assigned_provider, detail.task.assigned_model
+                );
                 if let Some(ref wt) = detail.task.worktree_path {
                     println!("  Worktree: {}", wt.display());
                 }
@@ -443,7 +569,11 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
     Ok(())
 }
 
-async fn handle_project(cfg: &SteadloopConfig, action: ProjectAction, json_out: bool) -> Result<()> {
+async fn handle_project(
+    cfg: &SteadloopConfig,
+    action: ProjectAction,
+    json_out: bool,
+) -> Result<()> {
     let client = make_client(cfg)?;
     match action {
         ProjectAction::Add {
@@ -458,7 +588,9 @@ async fn handle_project(cfg: &SteadloopConfig, action: ProjectAction, json_out: 
                     default_branch,
                 })
                 .await?;
-            print_out(&proj, json_out, || println!("Added project {} ({})", proj.name, proj.id));
+            print_out(&proj, json_out, || {
+                println!("Added project {} ({})", proj.name, proj.id)
+            });
         }
         ProjectAction::List => {
             let list = client.list_projects().await?;
@@ -550,5 +682,72 @@ fn print_out<T: serde::Serialize>(val: &T, json_out: bool, text_fn: impl FnOnce(
         println!("{}", serde_json::to_string_pretty(val).unwrap());
     } else {
         text_fn();
+    }
+}
+
+fn render_launchd_plist(bin_path: &str, steadloop_home: &std::path::Path) -> String {
+    let log_path = steadloop_home.join("steadloopd.log");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.steadloop.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin_path}</string>
+    <string>daemon</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{}</string>
+  <key>StandardErrorPath</key>
+  <string>{}</string>
+</dict>
+</plist>
+"#,
+        log_path.display(),
+        log_path.display()
+    )
+}
+
+fn render_systemd_unit(bin_path: &str, _steadloop_home: &std::path::Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Steadloop Agent Continuity Daemon\n\
+         After=network.target\n\n\
+         [Service]\n\
+         ExecStart={bin_path} daemon run\n\
+         Restart=on-failure\n\
+         RestartSec=3\n\n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_valid_service_definitions() {
+        let plist = render_launchd_plist(
+            "/usr/local/bin/steadloop",
+            std::path::Path::new("/tmp/.steadloop"),
+        );
+        assert!(plist.contains("dev.steadloop.daemon"));
+        assert!(plist.contains("/usr/local/bin/steadloop"));
+
+        let unit = render_systemd_unit(
+            "/usr/local/bin/steadloop",
+            std::path::Path::new("/tmp/.steadloop"),
+        );
+        assert!(unit.contains("ExecStart=/usr/local/bin/steadloop daemon run"));
+        assert!(unit.contains("WantedBy=default.target"));
     }
 }
