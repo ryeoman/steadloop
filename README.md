@@ -23,7 +23,7 @@ A standalone, local-first, provider-agnostic **agent continuity runtime** writte
 - **Subscription-first routing**: Optimizes across your active subscriptions (`claude`, `agy`, `codex`) and enforces explicit subscription-only billing policies—never silently falling back to paid API billing.
 - **One engine, three interfaces**:
   - **MCP** (`steadloop mcp serve`) — Universal integration contract for AI hosts
-  - **TUI** (`steadloop tui`) — Interactive Ratatui control center
+  - **Desktop GUI** (`crates/steadloop-gui` / `steadloop gui`) — Tauri v2 desktop control center
   - **CLI** (`steadloop`) — Scriptable automation interface
 
 ---
@@ -45,8 +45,8 @@ cargo build --release
 # Install Steadloop MCP into detected AI hosts (Claude Code, Antigravity, Codex)
 ./target/release/steadloop integration install --host all --scope user
 
-# Launch the interactive TUI control center
-./target/release/steadloop tui
+# Launch the desktop GUI (or run `npm --prefix crates/steadloop-gui run tauri dev` during development)
+./target/release/steadloop gui
 ```
 
 ---
