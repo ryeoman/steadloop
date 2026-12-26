@@ -112,6 +112,51 @@ impl RuntimeEngine {
         Ok(task)
     }
 
+    pub fn approve_task(&self, id: &TaskId) -> Result<TaskRecord> {
+        let task = self.storage.get_task(id)?;
+        if task.state != TaskState::ReviewRequired {
+            return Err(SteadloopError::InvalidStateTransition {
+                from: task.state.to_string(),
+                to: TaskState::Completed.to_string(),
+            });
+        }
+        let updated = self.storage.transition_task(
+            id,
+            TaskState::Completed,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )?;
+        self.storage
+            .append_audit_log("task_approved", Some(id.as_str()), &updated.title)?;
+        Ok(updated)
+    }
+
+    pub fn request_changes(&self, id: &TaskId, feedback: &str) -> Result<TaskRecord> {
+        let task = self.storage.get_task(id)?;
+        if task.state != TaskState::ReviewRequired {
+            return Err(SteadloopError::InvalidStateTransition {
+                from: task.state.to_string(),
+                to: TaskState::Pending.to_string(),
+            });
+        }
+        self.storage.append_task_feedback(id, feedback)?;
+        let updated = self.storage.transition_task(
+            id,
+            TaskState::Pending,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )?;
+        self.storage
+            .append_audit_log("task_changes_requested", Some(id.as_str()), feedback)?;
+        Ok(updated)
+    }
+
     /// Scans SQLite on daemon startup for orphaned RUNNING/CHECKPOINTING tasks,
     /// snapshots their Git worktrees, and transitions them to HANDOFF or BLOCKED.
     pub fn reconcile_on_startup(&self) -> Result<Vec<TaskRecord>> {
@@ -557,4 +602,104 @@ fn build_prompt(task: &TaskRecord, checkpoint: Option<&Checkpoint>) -> String {
         ));
     }
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use steadloop_core::{
+        AgentRole, EffortLevel, RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec,
+    };
+    use steadloop_storage::Storage;
+
+    fn test_engine() -> RuntimeEngine {
+        let storage = Storage::open_in_memory().unwrap();
+        let config = SteadloopConfig::for_home("/tmp/steadloop-test");
+        RuntimeEngine::new(config, storage, Vec::new())
+    }
+
+    fn create_review_task(engine: &RuntimeEngine) -> TaskRecord {
+        let t = engine
+            .submit_task(&TaskSpec {
+                title: "Review me".into(),
+                prompt: "Initial prompt".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Medium,
+                effort: EffortLevel::Medium,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+            })
+            .unwrap();
+        engine
+            .storage
+            .transition_task(
+                &t.id,
+                TaskState::Assigned,
+                Some(&ProviderId::ClaudeCode),
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        engine
+            .storage
+            .transition_task(
+                &t.id,
+                TaskState::Running,
+                Some(&ProviderId::ClaudeCode),
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        engine
+            .storage
+            .transition_task(
+                &t.id,
+                TaskState::ReviewRequired,
+                Some(&ProviderId::ClaudeCode),
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn approve_and_request_changes_enforce_review_state() {
+        let engine = test_engine();
+        let pending = engine
+            .submit_task(&TaskSpec {
+                title: "Pending".into(),
+                prompt: "Do work".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: PathBuf::from("/tmp/repo"),
+                base_branch: None,
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+            })
+            .unwrap();
+        assert!(engine.approve_task(&pending.id).is_err());
+
+        let review = create_review_task(&engine);
+        let approved = engine.approve_task(&review.id).unwrap();
+        assert_eq!(approved.state, TaskState::Completed);
+
+        let review2 = create_review_task(&engine);
+        let requeued = engine
+            .request_changes(&review2.id, "Fix missing test")
+            .unwrap();
+        assert_eq!(requeued.state, TaskState::Pending);
+        assert!(requeued.prompt.contains("Fix missing test"));
+    }
 }

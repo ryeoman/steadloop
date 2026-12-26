@@ -297,6 +297,24 @@ impl Storage {
         Ok(())
     }
 
+    pub fn append_task_feedback(&self, id: &TaskId, feedback: &str) -> Result<TaskRecord> {
+        let trimmed = feedback.trim();
+        let mut task = self.get_task(id)?;
+        if !trimmed.is_empty() {
+            let updated_prompt = format!("{}\n\n--- Review Feedback ---\n{}", task.prompt, trimmed);
+            let now = Utc::now();
+            let conn = self.lock()?;
+            conn.execute(
+                "UPDATE tasks SET prompt = ?1, updated_at = ?2 WHERE id = ?3",
+                params![updated_prompt, now.to_rfc3339(), id.as_str()],
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+            task.prompt = updated_prompt;
+            task.updated_at = now;
+        }
+        Ok(task)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn transition_task(
         &self,
@@ -552,6 +570,21 @@ impl Storage {
         )
         .optional()
         .map_err(|e| SteadloopError::Storage(e.to_string()))
+    }
+
+    pub fn list_checkpoints(&self, task_id: &TaskId) -> Result<Vec<Checkpoint>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT * FROM checkpoints WHERE task_id = ?1 ORDER BY created_at ASC")
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![task_id.as_str()], Self::row_to_checkpoint)
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| SteadloopError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     pub fn upsert_provider_health(&self, h: &ProviderHealthRecord) -> Result<()> {
@@ -900,5 +933,22 @@ mod tests {
         let loaded = store.latest_checkpoint(&t.id).unwrap().unwrap();
         assert_eq!(loaded.id, cp.id);
         assert_eq!(loaded.changed_files, vec![PathBuf::from("src/lib.rs")]);
+
+        let mut cp2 = cp.clone();
+        cp2.id = CheckpointId::new();
+        cp2.attempt_number = 2;
+        cp2.created_at = Utc::now() + chrono::Duration::seconds(1);
+        store.save_checkpoint(&cp2).unwrap();
+
+        let all_cps = store.list_checkpoints(&t.id).unwrap();
+        assert_eq!(all_cps.len(), 2);
+        assert_eq!(all_cps[0].attempt_number, 1);
+        assert_eq!(all_cps[1].attempt_number, 2);
+
+        let updated = store
+            .append_task_feedback(&t.id, "Please add edge-case tests")
+            .unwrap();
+        assert!(updated.prompt.contains("--- Review Feedback ---"));
+        assert!(updated.prompt.contains("Please add edge-case tests"));
     }
 }
