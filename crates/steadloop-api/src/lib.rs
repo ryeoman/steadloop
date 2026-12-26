@@ -1,0 +1,425 @@
+use axum::{
+    extract::{Path, Query, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::Response,
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use steadloop_core::{
+    Checkpoint, ExecutionRecord, ProjectRecord, ProviderHealthRecord, ProviderId, Result,
+    SteadloopError, TaskId, TaskRecord, TaskSpec, TaskState,
+};
+use steadloop_runtime::RuntimeEngine;
+use steadloop_worktree::WorktreeSnapshot;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ApiState {
+    pub engine: Arc<RuntimeEngine>,
+    pub auth_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub healthy: bool,
+    pub pid: u32,
+    pub total_tasks: usize,
+    pub active_tasks: usize,
+    pub blocked_tasks: usize,
+    pub providers: Vec<ProviderHealthRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskDetailResponse {
+    pub task: TaskRecord,
+    pub latest_checkpoint: Option<Checkpoint>,
+    pub worktree_snapshot: Option<WorktreeSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddProjectRequest {
+    pub name: String,
+    pub repo_path: PathBuf,
+    pub default_branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskListQuery {
+    pub state: Option<TaskState>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutionsQuery {
+    pub task_id: Option<String>,
+}
+
+pub fn build_router(state: ApiState) -> Router {
+    let protected = Router::new()
+        .route("/status", get(handle_status))
+        .route("/providers", get(handle_providers))
+        .route("/providers/{id}/enable", post(handle_provider_enable))
+        .route("/providers/{id}/disable", post(handle_provider_disable))
+        .route("/tasks", get(handle_list_tasks).post(handle_submit_task))
+        .route("/tasks/{id}", get(handle_get_task))
+        .route("/tasks/{id}/resume", post(handle_resume_task))
+        .route("/tasks/{id}/cancel", post(handle_cancel_task))
+        .route("/tasks/{id}/wait", post(handle_wait_task))
+        .route("/executions", get(handle_executions))
+        .route("/projects", get(handle_list_projects).post(handle_add_project))
+        .route("/projects/{id}", delete(handle_remove_project))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .with_state(state.clone());
+
+    Router::new()
+        .route("/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
+        .merge(protected)
+}
+
+async fn auth_middleware(
+    State(state): State<ApiState>,
+    req: Request,
+    next: Next,
+) -> std::result::Result<Response, StatusCode> {
+    let expected = format!("Bearer {}", state.auth_token);
+    let ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == expected);
+    if ok {
+        Ok(next.run(req).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn map_err(e: SteadloopError) -> (StatusCode, String) {
+    let code = match e {
+        SteadloopError::NotFound(_) => StatusCode::NOT_FOUND,
+        SteadloopError::Conflict(_) => StatusCode::CONFLICT,
+        SteadloopError::InvalidStateTransition { .. } => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (code, e.to_string())
+}
+
+async fn handle_status(
+    State(state): State<ApiState>,
+) -> std::result::Result<Json<DaemonStatus>, (StatusCode, String)> {
+    let providers = state
+        .engine
+        .storage
+        .list_provider_health()
+        .map_err(map_err)?;
+    let tasks = state.engine.storage.list_tasks(None).map_err(map_err)?;
+    let active_tasks = tasks
+        .iter()
+        .filter(|t| matches!(t.state, TaskState::Running | TaskState::Assigned | TaskState::Handoff))
+        .count();
+    let blocked_tasks = tasks.iter().filter(|t| t.state == TaskState::Blocked).count();
+    Ok(Json(DaemonStatus {
+        healthy: true,
+        pid: std::process::id(),
+        total_tasks: tasks.len(),
+        active_tasks,
+        blocked_tasks,
+        providers,
+    }))
+}
+
+async fn handle_providers(
+    State(state): State<ApiState>,
+) -> std::result::Result<Json<Vec<ProviderHealthRecord>>, (StatusCode, String)> {
+    let providers = state.engine.refresh_provider_health().await.map_err(map_err)?;
+    Ok(Json(providers))
+}
+
+async fn handle_provider_enable(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pid = ProviderId::parse(&id);
+    state.engine.set_provider_disabled(&pid, false).map_err(map_err)?;
+    let _ = state.engine.refresh_provider_health().await;
+    Ok(Json(serde_json::json!({"ok": true, "provider": pid})))
+}
+
+async fn handle_provider_disable(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pid = ProviderId::parse(&id);
+    state.engine.set_provider_disabled(&pid, true).map_err(map_err)?;
+    Ok(Json(serde_json::json!({"ok": true, "provider": pid})))
+}
+
+async fn handle_submit_task(
+    State(state): State<ApiState>,
+    Json(spec): Json<TaskSpec>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let task = state.engine.submit_task(&spec).map_err(map_err)?;
+    let engine = state.engine.clone();
+    let tid = task.id.clone();
+    tokio::spawn(async move {
+        if let Err(e) = engine.run_task_to_settlement(&tid).await {
+            tracing::error!(task_id = %tid, error = %e, "background task execution failed");
+        }
+    });
+    Ok(Json(task))
+}
+
+async fn handle_list_tasks(
+    State(state): State<ApiState>,
+    Query(q): Query<TaskListQuery>,
+) -> std::result::Result<Json<Vec<TaskRecord>>, (StatusCode, String)> {
+    let tasks = state.engine.storage.list_tasks(q.state).map_err(map_err)?;
+    Ok(Json(tasks))
+}
+
+async fn handle_get_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskDetailResponse>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state.engine.storage.get_task(&tid).map_err(map_err)?;
+    let latest_checkpoint = state.engine.storage.latest_checkpoint(&tid).map_err(map_err)?;
+    let worktree_snapshot = task
+        .worktree_path
+        .as_ref()
+        .and_then(|p| state.engine.worktrees.inspect_worktree(p).ok());
+    Ok(Json(TaskDetailResponse {
+        task,
+        latest_checkpoint,
+        worktree_snapshot,
+    }))
+}
+
+async fn handle_resume_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state.engine.resume_task(&tid).map_err(map_err)?;
+    let engine = state.engine.clone();
+    let tid_clone = tid.clone();
+    tokio::spawn(async move {
+        let _ = engine.run_task_to_settlement(&tid_clone).await;
+    });
+    Ok(Json(task))
+}
+
+async fn handle_cancel_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let task = state.engine.cancel_task(&tid).map_err(map_err)?;
+    Ok(Json(task))
+}
+
+async fn handle_wait_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<TaskRecord>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    loop {
+        let task = state.engine.storage.get_task(&tid).map_err(map_err)?;
+        if task.state.is_terminal()
+            || matches!(task.state, TaskState::ReviewRequired | TaskState::Blocked)
+        {
+            return Ok(Json(task));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+}
+
+async fn handle_executions(
+    State(state): State<ApiState>,
+    Query(q): Query<ExecutionsQuery>,
+) -> std::result::Result<Json<Vec<ExecutionRecord>>, (StatusCode, String)> {
+    let tid = q.task_id.map(TaskId::from_string);
+    let execs = state
+        .engine
+        .storage
+        .list_executions(tid.as_ref())
+        .map_err(map_err)?;
+    Ok(Json(execs))
+}
+
+async fn handle_list_projects(
+    State(state): State<ApiState>,
+) -> std::result::Result<Json<Vec<ProjectRecord>>, (StatusCode, String)> {
+    let projects = state.engine.storage.list_projects().map_err(map_err)?;
+    Ok(Json(projects))
+}
+
+async fn handle_add_project(
+    State(state): State<ApiState>,
+    Json(req): Json<AddProjectRequest>,
+) -> std::result::Result<Json<ProjectRecord>, (StatusCode, String)> {
+    let proj = state
+        .engine
+        .storage
+        .add_project(&req.name, &req.repo_path, req.default_branch.as_deref())
+        .map_err(map_err)?;
+    Ok(Json(proj))
+}
+
+async fn handle_remove_project(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let removed = state.engine.storage.remove_project(&id).map_err(map_err)?;
+    Ok(Json(serde_json::json!({ "removed": removed })))
+}
+
+#[derive(Clone)]
+pub struct ApiClient {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl ApiClient {
+    pub fn new(bind: &str, token: impl Into<String>) -> Self {
+        let base_url = if bind.starts_with("http") {
+            bind.to_string()
+        } else {
+            format!("http://{bind}")
+        };
+        Self {
+            base_url,
+            token: token.into(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub async fn health(&self) -> bool {
+        self.http
+            .get(format!("{}/health", self.base_url))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatus> {
+        self.get_json("/status").await
+    }
+
+    pub async fn providers(&self) -> Result<Vec<ProviderHealthRecord>> {
+        self.get_json("/providers").await
+    }
+
+    pub async fn enable_provider(&self, id: &str) -> Result<serde_json::Value> {
+        self.post_empty(&format!("/providers/{id}/enable")).await
+    }
+
+    pub async fn disable_provider(&self, id: &str) -> Result<serde_json::Value> {
+        self.post_empty(&format!("/providers/{id}/disable")).await
+    }
+
+    pub async fn submit_task(&self, spec: &TaskSpec) -> Result<TaskRecord> {
+        self.post_json("/tasks", spec).await
+    }
+
+    pub async fn list_tasks(&self) -> Result<Vec<TaskRecord>> {
+        self.get_json("/tasks").await
+    }
+
+    pub async fn get_task(&self, id: &str) -> Result<TaskDetailResponse> {
+        self.get_json(&format!("/tasks/{id}")).await
+    }
+
+    pub async fn resume_task(&self, id: &str) -> Result<TaskRecord> {
+        self.post_empty(&format!("/tasks/{id}/resume")).await
+    }
+
+    pub async fn cancel_task(&self, id: &str) -> Result<TaskRecord> {
+        self.post_empty(&format!("/tasks/{id}/cancel")).await
+    }
+
+    pub async fn wait_task(&self, id: &str) -> Result<TaskRecord> {
+        self.post_empty(&format!("/tasks/{id}/wait")).await
+    }
+
+    pub async fn list_executions(&self, task_id: Option<&str>) -> Result<Vec<ExecutionRecord>> {
+        let path = match task_id {
+            Some(tid) => format!("/executions?task_id={tid}"),
+            None => "/executions".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
+        self.get_json("/projects").await
+    }
+
+    pub async fn add_project(&self, req: &AddProjectRequest) -> Result<ProjectRecord> {
+        self.post_json("/projects", req).await
+    }
+
+    pub async fn remove_project(&self, id: &str) -> Result<serde_json::Value> {
+        let resp = self
+            .http
+            .delete(format!("{}/projects/{id}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| SteadloopError::Provider(e.to_string()))?;
+        Self::decode(resp).await
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| SteadloopError::Provider(e.to_string()))?;
+        Self::decode(resp).await
+    }
+
+    async fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| SteadloopError::Provider(e.to_string()))?;
+        Self::decode(resp).await
+    }
+
+    async fn post_empty<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| SteadloopError::Provider(e.to_string()))?;
+        Self::decode(resp).await
+    }
+
+    async fn decode<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T> {
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| SteadloopError::Provider(e.to_string()))?;
+        if !status.is_success() {
+            return Err(SteadloopError::Provider(format!("HTTP {status}: {text}")));
+        }
+        serde_json::from_str(&text).map_err(|e| SteadloopError::Provider(e.to_string()))
+    }
+}
