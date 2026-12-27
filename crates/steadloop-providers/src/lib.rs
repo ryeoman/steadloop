@@ -1319,7 +1319,10 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actio
 
         assert_eq!(result.status, ExecutionStatus::Succeeded);
         let warning = result.error_message.unwrap();
-        assert!(warning.contains("\"command\" action was denied"), "{warning}");
+        assert!(
+            warning.contains("\"command\" action was denied"),
+            "{warning}"
+        );
         assert_eq!(result.output, warning, "raw JSON must not be the output");
     }
 

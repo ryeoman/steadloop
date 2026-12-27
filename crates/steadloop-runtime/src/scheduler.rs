@@ -92,10 +92,7 @@ impl SchedulerLoop {
                 continue;
             }
 
-            let reason_str = task
-                .blocked_reason
-                .map(|r| r.as_str())
-                .unwrap_or("unknown");
+            let reason_str = task.blocked_reason.map(|r| r.as_str()).unwrap_or("unknown");
             let _ = engine.storage.append_audit_log(
                 "task_auto_resumed",
                 Some(task.id.as_str()),
@@ -338,14 +335,20 @@ mod tests {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                panic!("cooldown task did not auto-resume and complete; state={:?}", t.state);
+                panic!(
+                    "cooldown task did not auto-resume and complete; state={:?}",
+                    t.state
+                );
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
         let manual_after = engine.storage.get_task(&manual_task.id).unwrap();
         assert_eq!(manual_after.state, TaskState::Blocked);
-        assert_eq!(manual_after.blocked_reason, Some(BlockedReason::ManualPause));
+        assert_eq!(
+            manual_after.blocked_reason,
+            Some(BlockedReason::ManualPause)
+        );
 
         let resumed_after = engine.storage.get_task(&cooldown_task.id).unwrap();
         // Clean Succeeded attempt resets cooldown_retry_count back to 0.
@@ -394,12 +397,16 @@ mod tests {
 
         let engine_run = Arc::clone(&engine);
         let fast_id = fast_task.id.clone();
-        let run_handle = tokio::spawn(async move { engine_run.run_task_to_settlement(&fast_id).await });
+        let run_handle =
+            tokio::spawn(async move { engine_run.run_task_to_settlement(&fast_id).await });
 
         // Wait until fast_task is active in provider.execute
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while !engine.is_task_active(&fast_task.id) {
-            assert!(tokio::time::Instant::now() < deadline, "fast task never became active");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fast task never became active"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -440,11 +447,15 @@ mod tests {
 
         let engine2_run = Arc::clone(&engine2);
         let slow_id = slow_task.id.clone();
-        let run_handle2 = tokio::spawn(async move { engine2_run.run_task_to_settlement(&slow_id).await });
+        let run_handle2 =
+            tokio::spawn(async move { engine2_run.run_task_to_settlement(&slow_id).await });
 
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
         while !engine2.is_task_active(&slow_task.id) {
-            assert!(tokio::time::Instant::now() < deadline2, "slow task never became active");
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "slow task never became active"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -541,7 +552,10 @@ mod tests {
             .storage
             .set_task_blocked_reason(&capped_task.id, Some(BlockedReason::CooldownWaiting))
             .unwrap();
-        engine.storage.increment_cooldown_retry(&capped_task.id).unwrap();
+        engine
+            .storage
+            .increment_cooldown_retry(&capped_task.id)
+            .unwrap();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = SchedulerLoop::spawn(Arc::clone(&engine), shutdown_rx);
@@ -663,7 +677,10 @@ mod tests {
             if t.state == TaskState::ReviewRequired && t.attempt_count == 1 {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "first pass did not settle");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "first pass did not settle"
+            );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
 

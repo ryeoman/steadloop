@@ -54,8 +54,7 @@ impl WorktreeManager {
             } else {
                 trimmed
             };
-            path_part != ".steadloop/worktrees"
-                && !path_part.starts_with(".steadloop/worktrees/")
+            path_part != ".steadloop/worktrees" && !path_part.starts_with(".steadloop/worktrees/")
         }))
     }
 
@@ -303,16 +302,13 @@ impl WorktreeManager {
         }
 
         let rev_range = format!("{base_branch}...{task_branch}");
-        let counts_out = run_git(repo_path, &["rev-list", "--left-right", "--count", &rev_range])?;
+        let counts_out = run_git(
+            repo_path,
+            &["rev-list", "--left-right", "--count", &rev_range],
+        )?;
         let mut counts_iter = counts_out.split_whitespace();
-        let behind_count: u32 = counts_iter
-            .next()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let ahead_count: u32 = counts_iter
-            .next()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let behind_count: u32 = counts_iter.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ahead_count: u32 = counts_iter.next().and_then(|s| s.parse().ok()).unwrap_or(0);
 
         let repo_dirty = self.is_repo_dirty(repo_path)?;
         let wt_porcelain = run_git(worktree_path, &["status", "--porcelain"])?;
@@ -334,9 +330,7 @@ impl WorktreeManager {
             .current_dir(repo_path)
             .args(["merge-tree", "--write-tree", &base_branch, &task_branch])
             .output()
-            .map_err(|e| {
-                SteadloopError::Worktree(format!("failed to run git merge-tree: {e}"))
-            })?;
+            .map_err(|e| SteadloopError::Worktree(format!("failed to run git merge-tree: {e}")))?;
 
         let has_conflicts = match merge_tree_out.status.code() {
             Some(0) => false,
@@ -519,17 +513,14 @@ impl WorktreeManager {
             }
         };
 
-        let recheck = match self.integration_check(
-            repo_path,
-            worktree_path,
-            Some(&check.base_branch),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                rollback_temp_commit(pre_commit_sha.as_deref());
-                return Err(e);
-            }
-        };
+        let recheck =
+            match self.integration_check(repo_path, worktree_path, Some(&check.base_branch)) {
+                Ok(r) => r,
+                Err(e) => {
+                    rollback_temp_commit(pre_commit_sha.as_deref());
+                    return Err(e);
+                }
+            };
         if recheck.has_conflicts {
             rollback_temp_commit(pre_commit_sha.as_deref());
             return Err(SteadloopError::Conflict(format!(

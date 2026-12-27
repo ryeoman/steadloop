@@ -954,7 +954,10 @@ mod tests {
     #[test]
     fn integration_models_round_trip_serde() {
         let strategy = IntegrationStrategy::MergeFfOnly;
-        assert_eq!(serde_json::to_string(&strategy).unwrap(), "\"merge_ff_only\"");
+        assert_eq!(
+            serde_json::to_string(&strategy).unwrap(),
+            "\"merge_ff_only\""
+        );
         assert_eq!(
             serde_json::to_string(&IntegrationStrategy::MergeNoFf).unwrap(),
             "\"merge_no_ff\""

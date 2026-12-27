@@ -412,11 +412,8 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
             force_watcher.abort();
             let _ = scheduler_handle.await;
 
-            let serve_res = tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                serve_handle,
-            )
-            .await;
+            let serve_res =
+                tokio::time::timeout(std::time::Duration::from_millis(500), serve_handle).await;
             if let Ok(Ok(Err(e))) = serve_res {
                 let _ = std::fs::remove_file(&cfg.pid_file_path);
                 return Err(e.into());
@@ -1272,8 +1269,14 @@ mod tests {
             colored.iris("Steadloop"),
             "\x1b[1;38;2;129;140;248mSteadloop\x1b[0m"
         );
-        assert_eq!(colored.teal("ONLINE"), "\x1b[1;38;2;45;212;191mONLINE\x1b[0m");
-        assert_eq!(colored.amber("OFFLINE"), "\x1b[38;2;245;158;11mOFFLINE\x1b[0m");
+        assert_eq!(
+            colored.teal("ONLINE"),
+            "\x1b[1;38;2;45;212;191mONLINE\x1b[0m"
+        );
+        assert_eq!(
+            colored.amber("OFFLINE"),
+            "\x1b[38;2;245;158;11mOFFLINE\x1b[0m"
+        );
         assert_eq!(colored.muted("meta"), "\x1b[38;2;148;163;184mmeta\x1b[0m");
     }
 

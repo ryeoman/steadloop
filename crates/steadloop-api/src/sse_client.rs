@@ -8,7 +8,7 @@ use steadloop_core::{Result, SteadloopError, StreamEnvelope, StreamHello, Stream
 #[derive(Debug, Clone)]
 pub enum SseFrame {
     Hello(StreamHello),
-    Envelope(StreamEnvelope),
+    Envelope(Box<StreamEnvelope>),
     KeepAlive,
 }
 
@@ -63,8 +63,9 @@ impl SseStream {
                 Ok(line) => self.process_line(&line),
                 Err(e) => {
                     self.reset_event_buf();
-                    self.pending
-                        .push_back(Err(SteadloopError::Provider(format!("invalid SSE UTF-8: {e}"))));
+                    self.pending.push_back(Err(SteadloopError::Provider(format!(
+                        "invalid SSE UTF-8: {e}"
+                    ))));
                 }
             }
         }
@@ -107,7 +108,10 @@ impl SseStream {
             return None;
         }
         let id = self.current_id.take();
-        let event = self.current_event.take().unwrap_or_else(|| "message".into());
+        let event = self
+            .current_event
+            .take()
+            .unwrap_or_else(|| "message".into());
         let data = self.data_lines.join("\n");
         self.data_lines.clear();
 
@@ -174,9 +178,9 @@ fn parse_sse_frame(id: Option<&str>, event: &str, data: &str) -> Result<SseFrame
     let (epoch, seq_str) = raw_id.split_once(':').ok_or_else(|| {
         SteadloopError::Provider(format!("invalid SSE id '{raw_id}', expected <epoch>:<seq>"))
     })?;
-    let seq = seq_str.parse::<u64>().map_err(|e| {
-        SteadloopError::Provider(format!("invalid SSE seq '{seq_str}': {e}"))
-    })?;
+    let seq = seq_str
+        .parse::<u64>()
+        .map_err(|e| SteadloopError::Provider(format!("invalid SSE seq '{seq_str}': {e}")))?;
 
     let data_val: serde_json::Value = serde_json::from_str(data)
         .map_err(|e| SteadloopError::Provider(format!("invalid SSE JSON for '{event}': {e}")))?;
@@ -188,11 +192,11 @@ fn parse_sse_frame(id: Option<&str>, event: &str, data: &str) -> Result<SseFrame
         SteadloopError::Provider(format!("unknown or malformed SSE payload '{event}': {e}"))
     })?;
 
-    Ok(SseFrame::Envelope(StreamEnvelope {
+    Ok(SseFrame::Envelope(Box::new(StreamEnvelope {
         epoch: epoch.to_string(),
         seq,
         payload,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -221,11 +225,13 @@ mod tests {
         let f3 = sse.next().await.unwrap().unwrap();
         assert!(matches!(
             f3,
-            SseFrame::Envelope(StreamEnvelope {
-                epoch,
-                seq: 5,
-                payload: StreamPayload::ResyncRequired(rr),
-            }) if epoch == "ep-1" && rr.reason == ResyncReason::Lagged
+            SseFrame::Envelope(env)
+                if env.epoch == "ep-1"
+                    && env.seq == 5
+                    && matches!(
+                        env.payload,
+                        StreamPayload::ResyncRequired(ref rr) if rr.reason == ResyncReason::Lagged
+                    )
         ));
 
         assert!(sse.next().await.is_none());
