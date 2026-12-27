@@ -67,6 +67,7 @@ interface TaskCanvasProps {
   onOpenEditor: (path: string) => void;
   onRunProjectCommand: (projectId: string) => void;
   onSetProjectRunCommand: (projectId: string, command: string | null) => void;
+  onSetProjectChecks: (projectId: string, setup: string, check: string) => void;
 }
 
 function TaskCanvasInner(props: TaskCanvasProps) {
@@ -113,6 +114,7 @@ function TaskCanvasInner(props: TaskCanvasProps) {
           onOpenEditor: props.onOpenEditor,
           onRunProjectCommand: props.onRunProjectCommand,
           onSetProjectRunCommand: props.onSetProjectRunCommand,
+          onSetProjectChecks: props.onSetProjectChecks,
           onSelectTask: props.onSelectTask,
           onResumeTask: props.onResumeTask,
           onArchiveToggle: props.onArchiveToggle,
@@ -142,6 +144,7 @@ function TaskCanvasInner(props: TaskCanvasProps) {
       props.onOpenEditor,
       props.onRunProjectCommand,
       props.onSetProjectRunCommand,
+      props.onSetProjectChecks,
       props.onSelectTask,
       props.onResumeTask,
       props.onArchiveToggle,

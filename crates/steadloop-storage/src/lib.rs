@@ -181,6 +181,8 @@ impl Storage {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         Self::ensure_column(&conn, "projects", "run_command", "TEXT")?;
+        Self::ensure_column(&conn, "projects", "setup_command", "TEXT")?;
+        Self::ensure_column(&conn, "projects", "check_command", "TEXT")?;
         Self::ensure_column(
             &conn,
             "checkpoints",
@@ -1103,6 +1105,8 @@ impl Storage {
             default_branch: default_branch.map(str::to_string),
             created_at: Utc::now(),
             run_command: None,
+            setup_command: None,
+            check_command: None,
         };
         conn.execute(
             "INSERT INTO projects (id, name, repo_path, default_branch, created_at)
@@ -1119,28 +1123,26 @@ impl Storage {
         Ok(record)
     }
 
+    fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
+        Ok(ProjectRecord {
+            id: ProjectId::from_string(row.get::<_, String>("id")?),
+            name: row.get("name")?,
+            repo_path: PathBuf::from(row.get::<_, String>("repo_path")?),
+            default_branch: row.get("default_branch")?,
+            created_at: parse_dt(&row.get::<_, String>("created_at")?),
+            run_command: row.get("run_command")?,
+            setup_command: row.get("setup_command")?,
+            check_command: row.get("check_command")?,
+        })
+    }
+
     pub fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, repo_path, default_branch, created_at, run_command FROM projects ORDER BY created_at DESC")
+            .prepare("SELECT * FROM projects ORDER BY created_at DESC")
             .map_err(|e| SteadloopError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let repo_path: String = row.get(2)?;
-                let default_branch: Option<String> = row.get(3)?;
-                let created_at: String = row.get(4)?;
-                let run_command: Option<String> = row.get(5).unwrap_or(None);
-                Ok(ProjectRecord {
-                    id: ProjectId::from_string(id),
-                    name,
-                    repo_path: PathBuf::from(repo_path),
-                    default_branch,
-                    created_at: parse_dt(&created_at),
-                    run_command,
-                })
-            })
+            .query_map([], Self::row_to_project)
             .map_err(|e| SteadloopError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1149,46 +1151,57 @@ impl Storage {
         Ok(out)
     }
 
+    /// The registered project that a task's repository belongs to.
+    pub fn project_for_repo(&self, repo_path: &Path) -> Result<Option<ProjectRecord>> {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let wanted = real(repo_path);
+        Ok(self
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.repo_path == repo_path || real(&p.repo_path) == wanted))
+    }
+
     pub fn set_project_run_command(
         &self,
         id: &str,
         run_command: Option<&str>,
     ) -> Result<ProjectRecord> {
-        let trimmed = run_command
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let conn = self.lock()?;
-        let updated = conn
-            .execute(
-                "UPDATE projects SET run_command = ?1 WHERE id = ?2",
-                params![trimmed, id],
-            )
-            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
-        if updated == 0 {
-            return Err(SteadloopError::NotFound(format!("project {id}")));
-        }
         conn.query_row(
-            "SELECT id, name, repo_path, default_branch, created_at, run_command FROM projects WHERE id = ?1",
-            params![id],
-            |row| {
-                let id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let repo_path: String = row.get(2)?;
-                let default_branch: Option<String> = row.get(3)?;
-                let created_at: String = row.get(4)?;
-                let run_command: Option<String> = row.get(5).unwrap_or(None);
-                Ok(ProjectRecord {
-                    id: ProjectId::from_string(id),
-                    name,
-                    repo_path: PathBuf::from(repo_path),
-                    default_branch,
-                    created_at: parse_dt(&created_at),
-                    run_command,
-                })
-            },
+            "UPDATE projects SET run_command = ?1 WHERE id = ?2 RETURNING *",
+            params![run_command.and_then(non_blank), id],
+            Self::row_to_project,
         )
-        .map_err(|e| SteadloopError::Storage(e.to_string()))
+        .optional()
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?
+        .ok_or_else(|| SteadloopError::NotFound(format!("project {id}")))
+    }
+
+    /// Changes the commands that are given. A blank one is removed.
+    pub fn set_project_checks(
+        &self,
+        id: &str,
+        setup_command: Option<&str>,
+        check_command: Option<&str>,
+    ) -> Result<ProjectRecord> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "UPDATE projects SET
+                setup_command = CASE WHEN ?1 THEN ?2 ELSE setup_command END,
+                check_command = CASE WHEN ?3 THEN ?4 ELSE check_command END
+             WHERE id = ?5 RETURNING *",
+            params![
+                setup_command.is_some(),
+                setup_command.and_then(non_blank),
+                check_command.is_some(),
+                check_command.and_then(non_blank),
+                id,
+            ],
+            Self::row_to_project,
+        )
+        .optional()
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?
+        .ok_or_else(|| SteadloopError::NotFound(format!("project {id}")))
     }
 
     pub fn remove_project(&self, id_or_name: &str) -> Result<bool> {
@@ -1406,6 +1419,10 @@ impl Storage {
             last_checked_at: lc_s.map(|s| parse_dt(&s)),
         })
     }
+}
+
+fn non_blank(s: &str) -> Option<&str> {
+    Some(s.trim()).filter(|s| !s.is_empty())
 }
 
 fn parse_dt(s: &str) -> DateTime<Utc> {
@@ -1744,6 +1761,35 @@ mod tests {
             .set_project_run_command(proj.id.as_str(), Some("   "))
             .unwrap();
         assert!(cleared.run_command.is_none());
+    }
+
+    #[test]
+    fn project_checks_change_one_at_a_time_and_are_found_by_repo() {
+        let store = Storage::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = store.add_project("app", dir.path(), None).unwrap();
+
+        store
+            .set_project_checks(proj.id.as_str(), Some("npm ci"), Some(" npm test "))
+            .unwrap();
+        let updated = store
+            .set_project_checks(proj.id.as_str(), Some(""), None)
+            .unwrap();
+        assert_eq!(updated.setup_command, None);
+        assert_eq!(updated.check_command.as_deref(), Some("npm test"));
+
+        let found = store.project_for_repo(&dir.path().join(".")).unwrap();
+        assert_eq!(found.unwrap().check_command.as_deref(), Some("npm test"));
+        assert!(
+            store
+                .project_for_repo(Path::new("/other"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            store.set_project_checks("nope", None, None),
+            Err(SteadloopError::NotFound(_))
+        ));
     }
 
     #[test]

@@ -120,6 +120,8 @@ function blockedReasonLabel(reason: BlockedReason): string {
       return "Missing worktree";
     case "no_changes":
       return "No changes";
+    case "setup_failed":
+      return "Setup failed";
     case "manual_pause":
       return "Paused";
   }

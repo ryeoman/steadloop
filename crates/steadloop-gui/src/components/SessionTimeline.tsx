@@ -125,6 +125,7 @@ function buildTimelineItems(events: AgentEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
   let lastAttempt: number | null = null;
   const openTools = new Map<string, number>();
+  let openCheck: Extract<TimelineItem, { kind: "tool" }> | null = null;
 
   for (const ev of events) {
     if (
@@ -244,7 +245,33 @@ function buildTimelineItems(events: AgentEvent[]): TimelineItem[] {
         });
         break;
       }
+      case "check_started": {
+        openCheck = {
+          key: `check-${ev.seq}`,
+          kind: "tool",
+          toolName: k.check === "setup" ? "Steadloop setup" : "Steadloop check",
+          inputSummary: k.command,
+          command: k.command,
+          timestamp: ev.timestamp,
+        };
+        items.push(openCheck);
+        break;
+      }
+      case "check_finished": {
+        if (openCheck) {
+          openCheck.ok = k.run.outcome === "passed";
+          openCheck.outputSummary = `${k.run.output}\n[${k.run.summary}]`.trim();
+          openCheck.durationMs = k.run.duration_ms;
+          openCheck = null;
+        }
+        break;
+      }
       case "session_finished": {
+        if (openCheck) {
+          openCheck.ok = false;
+          openCheck.outputSummary = "Stopped before it finished.";
+          openCheck = null;
+        }
         items.push({
           key: `fin-${ev.seq}`,
           kind: "status",

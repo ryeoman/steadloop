@@ -59,6 +59,10 @@ steadloop daemon start
 
 This starts `steadloopd` on `127.0.0.1:47821` with a local bearer token at `~/.steadloop/auth.token` and a SQLite database at `~/.steadloop/steadloop.db`.
 
+#### Finding the agent CLIs
+
+The daemon looks for `claude`, `agy` and `codex` on its `PATH`. The desktop app and login services start it without the folders that your shell adds, so the daemon then asks your login shell (`$SHELL`) for its `PATH` and also searches common install folders such as `~/.local/bin` and `/opt/homebrew/bin`. If a provider still shows `CLI not found in PATH`, start the daemon from a terminal where the CLI works.
+
 ### 4. Connect Your AI Apps (MCP)
 
 Register Steadloop as an MCP server across all detected AI coding apps with one command:
@@ -145,9 +149,30 @@ steadloop agents check opencode
 
 # Projects
 steadloop project add my-app /path/to/repo --default-branch main
+steadloop project set my-app --setup "npm ci" --check "npm test"
 steadloop project list
 steadloop project remove my-app
 ```
+
+---
+
+## Project Checks: Finished Means Tested
+
+An agent can say that it is done when the work is broken. Give a project a **check command** and Steadloop runs it itself before a task reaches review. Set it with the CLI, or on the project's card in the desktop app:
+
+```bash
+steadloop project set my-app --setup "npm ci" --check "npm test"
+steadloop project set my-app --setup ""   # an empty command removes it
+```
+
+- **Setup** runs once in each new worktree, before the first agent starts. If it fails, the task is `BLOCKED` and no agent is started. Fix the command, then resume the task.
+- **Check** runs in the worktree after an agent finishes with changed files. If it fails, its output goes back to an agent, at most twice. If it still fails, the task goes to review with the failure shown.
+- The review shows **Checked by Steadloop** apart from **Claimed by the agent**.
+- A project without a check command works as before, and the review says that Steadloop checked nothing.
+
+Both run in `sh` with `CI=true` and without a terminal, and stop after 30 minutes. Join several commands with `&&`. Setup does not run again when an agent adds a dependency, so use a check such as `npm ci && npm test` if that matters. Change the limits with `check_timeout_secs` and `max_check_repairs` in `~/.steadloop/config.toml`.
+
+The commands belong to the project that is registered for the task's repository. They run **outside** any agent's sandbox, with your user's permissions, on code that an agent just wrote. See [SECURITY.md](../SECURITY.md).
 
 ---
 

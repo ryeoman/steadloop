@@ -5,8 +5,9 @@
 //! agents to write as they go; test results come from the test commands they ran.
 
 use crate::{
-    AgentEvent, AgentEventKind, CheckpointProgress, CriterionProgress, CriterionState, ExecutionId,
-    ProviderId, SessionPhase, TestOutcome, TestRun, TestSummary, redact_secrets, truncate_utf8,
+    AgentEvent, AgentEventKind, CheckKind, CheckOutcome, CheckRun, CheckpointProgress,
+    CriterionProgress, CriterionState, ExecutionId, ProviderId, SessionPhase, TestOutcome, TestRun,
+    TestSummary, redact_secrets, truncate_utf8,
 };
 use std::collections::HashMap;
 
@@ -56,7 +57,28 @@ pub fn progress_from_events(events: &[AgentEvent], criteria: &[String]) -> Check
                 session.take_notes(&mut progress);
             }
             progress.criteria = unreported(criteria);
+            progress.failed_checks = 0;
             continue;
+        }
+        match &event.kind {
+            AgentEventKind::CheckStarted { check, .. } => {
+                // Setup that was interrupted has to run again.
+                if *check == CheckKind::Setup {
+                    progress.last_setup = None;
+                }
+                continue;
+            }
+            AgentEventKind::CheckFinished { run } => {
+                match run.kind {
+                    CheckKind::Setup => progress.last_setup = Some(run.clone()),
+                    CheckKind::Check => {
+                        progress.failed_checks += u32::from(run.outcome != CheckOutcome::Passed);
+                        progress.last_check = Some(run.clone());
+                    }
+                }
+                continue;
+            }
+            _ => {}
         }
         if sessions.last().map(|s| &s.id) != Some(&event.execution_id) {
             sessions.push(Session::new(event));
@@ -548,7 +570,49 @@ fn count_before(line: &str, word: &str) -> Option<u32> {
         .and_then(|w| w[0].parse().ok())
 }
 
-fn keep_end(text: &str, max_bytes: usize) -> String {
+/// Sums up a finished setup or check command. `exit_code` is `None` if a signal ended it.
+pub fn judge_check(
+    exit_code: Option<i32>,
+    timed_out: bool,
+    output: &str,
+) -> (CheckOutcome, String) {
+    if timed_out {
+        return (CheckOutcome::TimedOut, "stopped at the time limit".into());
+    }
+    let (outcome, mut summary) = match exit_code {
+        Some(0) => (CheckOutcome::Passed, "exit status 0".to_string()),
+        Some(126 | 127) => (
+            CheckOutcome::CouldNotRun,
+            "a command in it was not found or could not be started".to_string(),
+        ),
+        Some(code) => (CheckOutcome::Failed, format!("exit status {code}")),
+        None => (CheckOutcome::Failed, "ended by a signal".to_string()),
+    };
+    if let Some(counts) = parse_test_output(output) {
+        summary.push_str(&format!("; {}", counts.summary));
+    }
+    (outcome, summary)
+}
+
+/// Says that the project's checks did not pass, or `None` if they did.
+pub fn failed_check_note(run: &CheckRun) -> Option<String> {
+    let what = match run.outcome {
+        CheckOutcome::Passed => return None,
+        CheckOutcome::Failed => "failed",
+        CheckOutcome::TimedOut => "timed out",
+        CheckOutcome::CouldNotRun => "could not run",
+    };
+    let name = match run.kind {
+        CheckKind::Setup => "Setup command",
+        CheckKind::Check => "Checks",
+    };
+    Some(format!(
+        "{name} {what}: `{}` ({}).",
+        run.command, run.summary
+    ))
+}
+
+pub fn keep_end(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
