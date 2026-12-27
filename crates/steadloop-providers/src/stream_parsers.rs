@@ -1,8 +1,21 @@
+use crate::failure::{ReportedError, as_status};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use steadloop_core::{AgentEventKind, OutputStream, SessionPhase, UsageMetadata, truncate_utf8};
 
 const MAX_TOOL_PAYLOAD_BYTES: usize = 4000;
+
+/// True for events that carry the agent's own text or tool calls.
+fn has_agent_activity(events: &[AgentEventKind]) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e,
+            AgentEventKind::AssistantDelta { .. }
+                | AgentEventKind::AssistantMessage { .. }
+                | AgentEventKind::ToolCallStarted { .. }
+        )
+    })
+}
 
 fn summarize_value(val: &Value) -> String {
     match val {
@@ -118,6 +131,10 @@ pub struct ClaudeStreamParser {
     pub session_id: Option<String>,
     pub final_text: String,
     pub usage: Option<UsageMetadata>,
+    /// Error the CLI reported for this run. Never holds text written by the agent.
+    pub reported_error: Option<ReportedError>,
+    /// The agent has replied or called a tool.
+    pub agent_started: bool,
     saw_stream_deltas: bool,
     active_tools: HashMap<String, String>,
     emitted_tool_ids: HashSet<String>,
@@ -126,6 +143,12 @@ pub struct ClaudeStreamParser {
 
 impl ClaudeStreamParser {
     pub fn parse_line(&mut self, line: &str) -> Vec<AgentEventKind> {
+        let events = self.parse_event_line(line);
+        self.agent_started |= has_agent_activity(&events);
+        events
+    }
+
+    fn parse_event_line(&mut self, line: &str) -> Vec<AgentEventKind> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return vec![];
@@ -280,7 +303,52 @@ impl ClaudeStreamParser {
         }
     }
 
+    /// Claude delivers API errors as an assistant message with a top-level `error` category. A
+    /// later regular message means the run recovered. Subagent errors go back to the main agent.
+    fn track_api_error(&mut self, val: &Value) {
+        if val.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+            return;
+        }
+        self.reported_error = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|code| ReportedError {
+                code: Some(code.to_string()),
+                http_status: val.get("api_error_status").and_then(as_status),
+                message: val
+                    .pointer("/message/content/0/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            });
+    }
+
+    /// `result` can hold the agent's last reply, so its text only counts as an error message when
+    /// the event carries an API status.
+    fn track_result_error(&mut self, val: &Value) {
+        if val.get("is_error").and_then(|v| v.as_bool()) != Some(true) {
+            self.reported_error = None;
+            return;
+        }
+        let text = |key: &str| val.get(key).and_then(|v| v.as_str());
+        let http_status = val.get("api_error_status").and_then(as_status);
+        let error = self.reported_error.get_or_insert_with(|| ReportedError {
+            code: text("subtype")
+                .filter(|s| *s != "success")
+                .map(str::to_string),
+            http_status,
+            message: match http_status {
+                Some(_) => text("result").unwrap_or("").to_string(),
+                None => String::new(),
+            },
+        });
+        if text("terminal_reason") == Some("prompt_too_long") {
+            error.code = Some("prompt_too_long".to_string());
+        }
+    }
+
     fn parse_assistant_message(&mut self, val: &Value) -> Vec<AgentEventKind> {
+        self.track_api_error(val);
         let Some(content) = val
             .get("message")
             .and_then(|m| m.get("content"))
@@ -366,6 +434,7 @@ impl ClaudeStreamParser {
     }
 
     fn parse_result(&mut self, val: &Value) -> Vec<AgentEventKind> {
+        self.track_result_error(val);
         let mut out = Vec::new();
         if let Some(res_text) = val.get("result").and_then(|v| v.as_str())
             && !res_text.is_empty()
@@ -411,6 +480,10 @@ pub struct AgyStreamParser {
     /// Actions that ended the run because headless mode denied them. Empty when the agent carried
     /// on after a denial and finished with a reply.
     pub cut_short_by: Vec<String>,
+    /// Error the CLI reported for this run. Never holds text written by the agent.
+    pub reported_error: Option<ReportedError>,
+    /// The agent has replied or called a tool.
+    pub agent_started: bool,
     active_tools: HashMap<String, String>,
     last_step_was_tool: bool,
 }
@@ -439,6 +512,30 @@ impl AgyStreamParser {
                 text: line.to_string(),
             }],
         }
+    }
+
+    fn track_result_error(&mut self, result: &Value) {
+        let status = result.get("status").and_then(|v| v.as_str());
+        let error = result.get("error").filter(|e| !e.is_null());
+        self.reported_error = match (status, error) {
+            (None | Some("SUCCESS"), _) => None,
+            (Some(status), None) => Some(ReportedError {
+                message: format!("agy ended the run with status {status}"),
+                ..Default::default()
+            }),
+            (Some(_), Some(error)) => Some(ReportedError {
+                code: error
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                http_status: error.get("code").and_then(as_status),
+                message: error
+                    .get("message")
+                    .unwrap_or(error)
+                    .as_str()
+                    .map_or_else(|| error.to_string(), str::to_string),
+            }),
+        };
     }
 
     fn parse_step(&mut self, step: &Value) -> Vec<AgentEventKind> {
@@ -519,6 +616,7 @@ impl AgyStreamParser {
     }
 
     fn parse_envelope_result(&mut self, result: &Value) -> Vec<AgentEventKind> {
+        self.track_result_error(result);
         let mut out = Vec::new();
         let response = result
             .get("response")
@@ -569,6 +667,12 @@ impl AgyStreamParser {
     }
 
     pub fn parse_line(&mut self, line: &str) -> Vec<AgentEventKind> {
+        let events = self.parse_event_line(line);
+        self.agent_started |= has_agent_activity(&events);
+        events
+    }
+
+    fn parse_event_line(&mut self, line: &str) -> Vec<AgentEventKind> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return vec![];
@@ -706,6 +810,7 @@ impl AgyStreamParser {
                 }]
             }
             "result" => {
+                self.track_result_error(&val);
                 let mut out = Vec::new();
                 if let Some(res_text) = val
                     .get("result")
@@ -737,10 +842,20 @@ pub struct CodexStreamParser {
     pub session_id: Option<String>,
     pub final_text: String,
     pub usage: Option<UsageMetadata>,
+    /// Error the CLI reported for this run. Never holds text written by the agent.
+    pub reported_error: Option<ReportedError>,
+    /// The agent has replied or called a tool.
+    pub agent_started: bool,
 }
 
 impl CodexStreamParser {
     pub fn parse_line(&mut self, line: &str) -> Vec<AgentEventKind> {
+        let events = self.parse_event_line(line);
+        self.agent_started |= has_agent_activity(&events);
+        events
+    }
+
+    fn parse_event_line(&mut self, line: &str) -> Vec<AgentEventKind> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return vec![];
@@ -765,6 +880,11 @@ impl CodexStreamParser {
                 }]
             }
             "item.started" => {
+                // `error` items are notices from codex itself, not agent activity.
+                if val.pointer("/item/type").and_then(|v| v.as_str()) != Some("error") {
+                    self.agent_started = true;
+                    self.reported_error = None;
+                }
                 let Some(item) = val.get("item") else {
                     return vec![];
                 };
@@ -796,6 +916,11 @@ impl CodexStreamParser {
                 }
             }
             "item.completed" => {
+                // `error` items are notices from codex itself, not agent activity.
+                if val.pointer("/item/type").and_then(|v| v.as_str()) != Some("error") {
+                    self.agent_started = true;
+                    self.reported_error = None;
+                }
                 let Some(item) = val.get("item") else {
                     return vec![];
                 };
@@ -847,7 +972,24 @@ impl CodexStreamParser {
                     _ => vec![],
                 }
             }
+            // `error` also announces retries ("Reconnecting..."). `turn.failed` is final.
+            "error" | "turn.failed" => {
+                let message = val
+                    .pointer("/error/message")
+                    .or_else(|| val.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                self.reported_error = Some(ReportedError {
+                    message: message.to_string(),
+                    ..Default::default()
+                });
+                vec![AgentEventKind::RawLine {
+                    stream: OutputStream::Stdout,
+                    text: line.to_string(),
+                }]
+            }
             "turn.completed" => {
+                self.reported_error = None;
                 if let Some(usage) = val.get("usage") {
                     let input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64());
                     let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64());
@@ -965,7 +1107,8 @@ mod tests {
     }
 
     // The lines below follow the format of a real agy 1.6.4 run.
-    const AGY_INIT: &str = r#"{"event":"init","conversation_id":"c-1","init":{"cwd":"/w","tools":["run_command"]}}"#;
+    const AGY_INIT: &str =
+        r#"{"event":"init","conversation_id":"c-1","init":{"cwd":"/w","tools":["run_command"]}}"#;
 
     #[test]
     fn agy_envelope_yields_reply_and_tool_events() {
@@ -982,7 +1125,11 @@ mod tests {
         let evs = p.parse_line(r#"{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.5,"tool_info":{"name":"run_command","output":"a.txt"}}}"#);
         assert!(matches!(
             evs.as_slice(),
-            [AgentEventKind::ToolCallFinished { ok: true, duration_ms: Some(500), .. }]
+            [AgentEventKind::ToolCallFinished {
+                ok: true,
+                duration_ms: Some(500),
+                ..
+            }]
         ));
         for (state, text) in [("ACTIVE", "All "), ("ACTIVE", "done"), ("DONE", "\\n")] {
             let line = format!(
@@ -997,7 +1144,10 @@ mod tests {
         let evs = p.parse_line(r#"{"event":"result","result":{"status":"SUCCESS","response":"All done","usage":{"input_tokens":5,"output_tokens":2},"denied_actions":[{"action":"command"}]}}"#);
         assert!(matches!(
             evs.as_slice(),
-            [AgentEventKind::UsageUpdated { input_tokens: Some(5), .. }]
+            [AgentEventKind::UsageUpdated {
+                input_tokens: Some(5),
+                ..
+            }]
         ));
         assert_eq!(p.final_text, "All done");
         assert!(p.cut_short_by.is_empty(), "the agent finished its reply");

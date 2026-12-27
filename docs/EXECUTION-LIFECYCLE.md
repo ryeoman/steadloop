@@ -73,15 +73,21 @@ Not every failure means a subscription limit. Steadloop classifies every non-zer
 
 | Failure Kind | Detection Signals | Provider State Impact | Action |
 | :--- | :--- | :--- | :--- |
-| `RATE_LIMIT` | Claude `StopFailure` (`rate_limit`), HTTP 429 / quota patterns | `RATE_LIMITED` + cooldown | Checkpoint partial work -> `HANDOFF` to next available provider |
-| `AUTH_ERROR` | `authentication_failed`, expired OAuth/login prompt | `AUTH_REQUIRED` | Checkpoint -> `HANDOFF` if another provider exists, else `BLOCKED` + notify user |
-| `BILLING_ERROR` | `billing_error` / entitlement missing | `UNAVAILABLE` | Enforce subscription-only guard (no API fallback) -> `HANDOFF` or `BLOCKED` |
-| `TRANSIENT_NETWORK` | Timeout/DNS/socket reset | `DEGRADED` (on repeat) | Exponential backoff retry on same provider up to `max_transient_retries`; then `HANDOFF` |
+| `RATE_LIMIT` | Claude `rate_limit`, HTTP 429, or a usage limit / quota message from the CLI | `RATE_LIMITED` + cooldown | Checkpoint partial work -> `HANDOFF` to next available provider |
+| `AUTH_ERROR` | `authentication_failed`, HTTP 401, or a login message from the CLI | `AUTH_REQUIRED` | Checkpoint -> `HANDOFF` if another provider exists, else `BLOCKED` + notify user |
+| `BILLING_ERROR` | `billing_error`, HTTP 402, or an out-of-credits message from the CLI | `UNAVAILABLE` | Enforce subscription-only guard (no API fallback) -> `HANDOFF` or `BLOCKED` |
+| `TRANSIENT_NETWORK` | HTTP 5xx, overload, DNS, refused or reset connection | `DEGRADED` (on repeat) | Exponential backoff retry on same provider up to `max_transient_retries`; then `HANDOFF` |
 | `CLI_CRASH` | Unexpected signal / non-zero crash without rate-limit | `DEGRADED` | Checkpoint worktree -> retry once or `HANDOFF` |
 | `TIMEOUT` | Execution exceeded configured `print-timeout` / step timeout | Unchanged | Terminate process cleanly -> checkpoint -> `HANDOFF` or `BLOCKED` |
 | `MODEL_UNAVAILABLE` | Requested model not enabled on account | Unchanged | Re-route to fallback model on same provider or `HANDOFF` |
 | `CONTEXT_EXHAUSTED` | Context window limit reached | Unchanged | Checkpoint -> summarize diff/remaining steps -> `HANDOFF` (fresh context) |
 | `TOOL_OR_TASK_FAILURE` | Code/test failure reported by agent | `AVAILABLE` | Do **not** blame provider; record result -> `REVIEW_REQUIRED` or bounded retry |
+
+Only errors reported by the CLI itself count. Text from the agent, its commands and their output is never searched, so an agent that writes about a `429` does not start a cooldown. The sources, in order:
+
+1. **Structured error in the output stream**: Claude's `error` category and `api_error_status`, Codex's `turn.failed`, Antigravity's result `error` (or its `AGY_ERROR` line on stderr). An error that the run recovered from is dropped.
+2. **stderr**, only when the agent never started, such as a missing login. Warnings and log lines are skipped.
+3. **Exit status**: ended by a signal is `CLI_CRASH`, any other failure is `TOOL_OR_TASK_FAILURE`.
 
 ---
 
