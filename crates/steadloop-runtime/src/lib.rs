@@ -15,6 +15,7 @@ use steadloop_core::{
     SteadloopError, StreamPayload, SyncSnapshot, TaskConflictInfo, TaskId, TaskRecord, TaskSpec,
     TaskState, TestOutcome, TestSummary, UsageMetadata, WorktreeCleanupResult,
     progress_from_events, progress_note_instructions, redact_secrets, truncate_utf8,
+    unconfirmed_criteria_note,
 };
 use steadloop_providers::{AgentProvider, ExecutionRequest, ProviderStreamEvent};
 use steadloop_router::TaskRouter;
@@ -1112,7 +1113,8 @@ impl RuntimeEngine {
         })
     }
 
-    fn collect_progress(&self, task: &TaskRecord) -> Result<CheckpointProgress> {
+    /// How far the task got, worked out from its events so far.
+    pub fn collect_progress(&self, task: &TaskRecord) -> Result<CheckpointProgress> {
         let mut events: Vec<AgentEvent> = Vec::new();
         loop {
             let after = events.last().map_or(0, |e| e.seq);
@@ -1994,6 +1996,9 @@ impl RuntimeEngine {
             }
 
             if result.status == ExecutionStatus::Succeeded {
+                // The run ending cleanly says nothing about whether the work is finished.
+                let criteria_note =
+                    unconfirmed_criteria_note(&self.collect_progress(&task)?.criteria);
                 if let Some(note) = no_change_note {
                     // Earlier attempts may have left work that still needs a review.
                     // If that can't be determined, let a person decide in review.
@@ -2006,7 +2011,10 @@ impl RuntimeEngine {
                         )
                         .unwrap_or(true)
                     {
-                        let msg = format!("{note}. The diff is from earlier attempts.");
+                        let mut msg = format!("{note}. The diff is from earlier attempts.");
+                        if let Some(criteria_note) = criteria_note {
+                            msg = format!("{msg} {criteria_note}");
+                        }
                         self.append_task_log(task_id, &format!("{msg} Entering ReviewRequired."));
                         return self.transition_and_publish(
                             task_id,
@@ -2028,10 +2036,14 @@ impl RuntimeEngine {
                         Some(&msg),
                     );
                 }
-                let warning = result
+                let warnings: Vec<String> = result
                     .error_message
                     .as_ref()
-                    .map(|w| format!("{w}. The work may be incomplete."));
+                    .map(|w| format!("{w}. The work may be incomplete."))
+                    .into_iter()
+                    .chain(criteria_note)
+                    .collect();
+                let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
                 self.append_task_log(
                     task_id,
                     &match &warning {

@@ -30,6 +30,7 @@ import type {
   LiveSessionSnapshot,
   ProviderHealthRecord,
   StreamMode,
+  CriterionProgress,
   TaskDetailResponse,
   TaskRecord,
   WorktreeDiff,
@@ -65,6 +66,11 @@ function formatBlockedReason(reason: BlockedReason): string {
     case "no_changes":
       return "No files changed";
   }
+}
+
+function criterionLabel(c: CriterionProgress): string {
+  if (c.state === "met") return "Reported met";
+  return c.state === "not_met" ? "Reported not met" : "Not reported";
 }
 
 interface TaskInspectorProps {
@@ -1491,14 +1497,7 @@ export function TaskInspector({
                   ))}
                   {(cp.progress?.criteria ?? []).map((c, idx) => (
                     <div key={idx} style={{ fontSize: 12.5, marginTop: 6 }}>
-                      <strong>
-                        {c.state === "met"
-                          ? "Reported met"
-                          : c.state === "not_met"
-                            ? "Reported not met"
-                            : "Not reported"}
-                        :
-                      </strong>{" "}
+                      <strong>{criterionLabel(c)}:</strong>{" "}
                       {c.criterion}
                       {c.note && ` (${c.note})`}
                     </div>
@@ -1572,9 +1571,16 @@ export function TaskInspector({
                   Acceptance Criteria
                 </div>
                 <ul style={{ margin: 0, paddingLeft: 20, lineHeight: 1.7 }}>
-                  {currentTask.acceptance_criteria.map((c, idx) => (
-                    <li key={idx}>{c}</li>
-                  ))}
+                  {currentTask.acceptance_criteria.map((c, idx) => {
+                    const reported = detail?.progress?.criteria[idx];
+                    return (
+                      <li key={idx}>
+                        {reported && <strong>{criterionLabel(reported)}: </strong>}
+                        {c}
+                        {reported?.note && ` (${reported.note})`}
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             )}

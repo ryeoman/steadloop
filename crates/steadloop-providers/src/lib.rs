@@ -319,6 +319,13 @@ impl Default for ClaudeCodeAdapter {
     }
 }
 
+/// Lets the agent build and test its work. Shell commands run without a prompt, but only inside
+/// Claude Code's sandbox: they can write to the working directory and a temp directory, and reach
+/// no host that the user has not allowed. Leaving the sandbox still needs approval, which `-p`
+/// denies. Where the sandbox can't run (Linux without bubblewrap), commands stay denied as before.
+const CLAUDE_SANDBOX_SETTINGS: &str =
+    r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}"#;
+
 impl ClaudeCodeAdapter {
     fn build_command(&self, req: &ExecutionRequest, mcp_config: &Path) -> Command {
         let mut cmd = Command::new(&self.binary);
@@ -326,10 +333,11 @@ impl ClaudeCodeAdapter {
             .arg("-p")
             .arg(&req.prompt)
             // `-p` denies anything that would prompt, including edits. `acceptEdits` approves
-            // edits inside the working directory only; other shell commands stay denied unless
-            // the user's own permission rules allow them.
+            // edits inside the working directory only.
             .arg("--permission-mode")
             .arg("acceptEdits")
+            .arg("--settings")
+            .arg(CLAUDE_SANDBOX_SETTINGS)
             .arg("--output-format")
             .arg("stream-json")
             .arg("--verbose")
@@ -1276,6 +1284,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn claude_runs_shell_commands_only_in_its_sandbox() {
+        let cmd =
+            ClaudeCodeAdapter::default().build_command(&test_request(), Path::new("/tmp/mcp.json"));
+        let args = args_of(&cmd);
+        let at = args.iter().position(|a| a == "--settings").unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true }
+            })
+        );
     }
 
     #[cfg(unix)]

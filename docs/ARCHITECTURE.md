@@ -180,9 +180,10 @@ The v0.1 MCP surface exposes provider-agnostic task orchestration tools:
 
   | CLI | Flag | What it allows |
   | :--- | :--- | :--- |
-  | Claude Code | `--permission-mode acceptEdits` | File edits and basic file commands (`mkdir`, `mv`, `cp`, ...) in the working directory. Other shell commands that need approval are denied. |
+  | Claude Code | `--permission-mode acceptEdits` | File edits in the working directory. |
+  | Claude Code | `--settings` with its Bash sandbox and auto-allow on | Sandboxed shell commands, such as builds and tests. They write only to the working directory and a temp directory, and reach only hosts that the user allowed. Leaving the sandbox needs approval, so it is denied. Where the sandbox is unavailable (Linux without `bubblewrap` and `socat`), commands that need approval stay denied. |
   | Codex | `--sandbox workspace-write` | Edits and sandboxed commands that write only to the working directory and temp directories. |
   | Antigravity | `--mode accept-edits` | File edits in the workspace. A denied shell command ends the run, so the adapter tells the agent to use only its file tools. |
 
-  Rules in the user's own CLI settings still apply, so allowing a test command there lets Claude Code run it.
+  Rules in the user's own CLI settings still apply. A sandbox limits accidents, not a determined attacker: Claude Code's documentation says that its sandbox is not a security boundary.
 - **Recursion protection**: When Steadloop spawns a provider CLI to execute a task, it passes an empty/restricted MCP config and increments `STEADLOOP_DELEGATION_DEPTH` (rejecting nested delegation beyond the configured limit) so a worker agent cannot recursively invoke Steadloop.

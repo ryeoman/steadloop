@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use steadloop_api::{AddProjectRequest, ApiClient, ApiState, build_router};
 use steadloop_core::{
-    AgentEventKind, AgentRole, EffortLevel, IntegrationStrategy, ProviderId, RoutingPolicy,
-    SteadloopConfig, TaskComplexity, TaskSpec, UpdateCheckState,
+    AgentEventKind, AgentRole, CriterionState, EffortLevel, IntegrationStrategy, ProviderId,
+    RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec, UpdateCheckState,
 };
 use steadloop_hosts::{
     AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration, GenericMcpIntegration,
@@ -827,6 +827,23 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
                 );
                 if let Some(ref wt) = detail.task.worktree_path {
                     println!("  Worktree: {}", wt.display());
+                }
+                if let Some(ref note) = detail.task.last_error {
+                    println!("  Note: {note}");
+                }
+                for (i, c) in detail.progress.iter().flat_map(|p| &p.criteria).enumerate() {
+                    let state = match c.state {
+                        CriterionState::Met => "reported met",
+                        CriterionState::NotMet => "reported not met",
+                        CriterionState::Unreported => "not reported",
+                    };
+                    let note = c.note.as_ref().map(|n| format!(" ({n})"));
+                    println!(
+                        "  Criterion {} {state}: {}{}",
+                        i + 1,
+                        c.criterion,
+                        note.unwrap_or_default()
+                    );
                 }
                 if let Some(ref live) = detail.live_session {
                     println!(

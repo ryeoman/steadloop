@@ -453,9 +453,9 @@ async fn clean_exit_without_changes_blocks_instead_of_review() {
     let engine = setup_engine(&home, vec![claude.clone()]);
     engine.refresh_provider_health().await.unwrap();
 
-    let t = engine
-        .submit_task(&make_spec(&repo, RoutingPolicy::Balanced, None))
-        .unwrap();
+    let mut spec = make_spec(&repo, RoutingPolicy::Balanced, None);
+    spec.acceptance_criteria.clear();
+    let t = engine.submit_task(&spec).unwrap();
     let blocked = engine.run_task_to_settlement(&t.id).await.unwrap();
     assert_eq!(blocked.state, TaskState::Blocked);
     assert_eq!(blocked.blocked_reason, Some(BlockedReason::NoChanges));
@@ -493,6 +493,7 @@ async fn text_only_roles_reach_review_without_changes() {
 
     let mut spec = make_spec(&repo, RoutingPolicy::Balanced, None);
     spec.role = AgentRole::Reviewer;
+    spec.acceptance_criteria.clear();
     let t = engine.submit_task(&spec).unwrap();
     let done = engine.run_task_to_settlement(&t.id).await.unwrap();
     assert_eq!(done.state, TaskState::ReviewRequired);
@@ -686,4 +687,42 @@ async fn handoff_after_a_reviewed_run_uses_the_newest_progress() {
     assert!(prompts[0].contains("- FAILED: `cargo test` (2 passed, 1 failed)"));
     assert!(prompts[1].contains("- PASSED: `cargo test` (3 passed, 0 failed)"));
     assert!(!prompts[1].contains("- FAILED"));
+}
+
+#[tokio::test]
+async fn review_names_the_criteria_that_were_not_confirmed() {
+    for (reply, expected) in [
+        (
+            "STEADLOOP CRITERION 1 MET: cargo test passes\n\
+             STEADLOOP CRITERION 2 NOT MET: could not run cargo clippy\n",
+            Some(
+                "The agent confirmed 1 of 3 acceptance criteria (reported as not met: 2; not \
+                 reported: 3).",
+            ),
+        ),
+        (
+            "STEADLOOP CRITERION 1 MET: a\nSTEADLOOP CRITERION 2 MET: b\n\
+             STEADLOOP CRITERION 3 MET: c\n",
+            None,
+        ),
+    ] {
+        let home = TempDir::new().unwrap();
+        let repo = init_git_repo();
+        let claude = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+        claude.push_behavior(MockBehavior::Succeed {
+            output: reply.into(),
+            files_to_write: vec![("part1.txt".into(), "done\n".into())],
+        });
+        let engine = setup_engine(&home, vec![claude]);
+        engine.refresh_provider_health().await.unwrap();
+        let mut spec = make_spec(&repo, RoutingPolicy::Balanced, None);
+        spec.acceptance_criteria = vec!["tests".into(), "clippy".into(), "docs".into()];
+        let t = engine.submit_task(&spec).unwrap();
+        let done = engine.run_task_to_settlement(&t.id).await.unwrap();
+        assert_eq!(done.state, TaskState::ReviewRequired);
+        assert_eq!(done.last_error.as_deref(), expected);
+
+        let approved = engine.approve_task(&t.id).unwrap();
+        assert_eq!(approved.last_error, None);
+    }
 }
