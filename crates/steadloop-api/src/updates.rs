@@ -165,6 +165,40 @@ fn save_cache(path: &Path, cache: &UpdateCache) {
     }
 }
 
+/// Re-evaluates release data against `current_version`, which may differ from the
+/// version that fetched it (a cache written before an upgrade, or an older daemon).
+fn rebase_on_version(info: &mut UpdateInfo, current_version: &str, channel: InstallChannel) {
+    info.current_version = current_version.to_string();
+    info.install_channel = channel;
+    let Some(latest) = info.latest_version.as_deref() else {
+        return; // Disabled or failed: there is no release to compare with.
+    };
+    info.update_available = is_newer_version(current_version, latest);
+    if info.update_available {
+        info.state = UpdateCheckState::UpdateAvailable;
+        info.upgrade_hint = upgrade_hint_for(
+            channel,
+            Some(latest),
+            info.gui_download_url.as_deref(),
+            info.release_url.as_deref(),
+        );
+    } else {
+        info.state = UpdateCheckState::UpToDate;
+        info.upgrade_hint = format!("Steadloop v{current_version} is up to date.");
+    }
+}
+
+/// Makes a daemon's answer describe the running program. The daemon can still be on
+/// the previous version after an upgrade, for example while it finishes active tasks.
+pub(crate) fn rebase_on_running_program(info: &mut UpdateInfo) {
+    let exe_path = std::env::current_exe().ok();
+    rebase_on_version(
+        info,
+        env!("CARGO_PKG_VERSION"),
+        detect_install_channel(exe_path.as_deref()),
+    );
+}
+
 pub async fn check_for_updates(cfg: &SteadloopConfig, force: bool) -> UpdateInfo {
     check_for_updates_with_base(
         cfg,
@@ -260,6 +294,7 @@ pub async fn check_for_updates_with_base(
         c.checked_at = now;
         c.payload.checked_at = now;
         c.payload.from_cache = true;
+        rebase_on_version(&mut c.payload, current_version, channel);
         save_cache(&cpath, &c);
         return c.payload;
     }
@@ -533,5 +568,84 @@ mod tests {
         let failed = check_for_updates_with_base(&fresh_cfg, true, &base, "0.4.1").await;
         assert_eq!(failed.state, UpdateCheckState::Failed);
         assert!(failed.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn upgrading_with_an_unchanged_release_reports_up_to_date() {
+        let app = Router::new().route(
+            "/repos/ryeoman/steadloop/releases/latest",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key("if-none-match") {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                (
+                    [("etag", "\"etag-1\"")],
+                    Json(serde_json::json!({
+                        "tag_name": "v0.5.0",
+                        "html_url": "https://github.com/ryeoman/steadloop/releases/tag/v0.5.0",
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let home = TempDir::new().unwrap();
+        let cfg = SteadloopConfig::for_home(home.path());
+        let before = check_for_updates_with_base(&cfg, false, &base, "0.4.1").await;
+        assert!(before.update_available);
+
+        // The first check answers 304; the second reads what that check cached.
+        for _ in 0..2 {
+            let after = check_for_updates_with_base(&cfg, false, &base, "0.5.0").await;
+            assert!(after.from_cache);
+            assert_eq!(after.state, UpdateCheckState::UpToDate);
+            assert!(!after.update_available);
+            assert_eq!(after.current_version, "0.5.0");
+            assert_eq!(after.upgrade_hint, "Steadloop v0.5.0 is up to date.");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_compares_against_its_own_version_not_the_daemons() {
+        let running = env!("CARGO_PKG_VERSION");
+        let app = Router::new().route(
+            "/updates/check",
+            get(move || async move {
+                Json(serde_json::json!({
+                    "state": "update_available",
+                    "current_version": "0.0.1",
+                    "latest_version": running,
+                    "update_available": true,
+                    "release_url": null,
+                    "gui_download_url": null,
+                    "cli_download_url": null,
+                    "release_notes": null,
+                    "published_at": null,
+                    "install_channel": "standalone",
+                    "upgrade_hint": "Download it",
+                    "checked_at": "2026-12-27T00:00:00Z",
+                    "from_cache": false,
+                    "error": null
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let info = crate::ApiClient::new(&addr, "token")
+            .check_update(true)
+            .await
+            .unwrap();
+        assert_eq!(info.state, UpdateCheckState::UpToDate);
+        assert!(!info.update_available);
+        assert_eq!(info.current_version, running);
     }
 }
