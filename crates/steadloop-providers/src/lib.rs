@@ -2,8 +2,8 @@ pub mod failure;
 pub mod stream_parsers;
 
 use async_trait::async_trait;
-use chrono::Utc;
-use failure::{ReportedError, classify_cli_failure};
+use chrono::{DateTime, Local, Utc};
+use failure::{ReportedError, classify_cli_failure, limit_reset_in_text};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,18 @@ fn describe_failure(
         (true, None) => "CLI was terminated by a signal".to_string(),
     };
     (kind, message)
+}
+
+/// When the limit that stopped a run ends. `structured` is a time from the CLI's own data.
+fn limit_reset(
+    kind: FailureKind,
+    structured: Option<DateTime<Utc>>,
+    message: &str,
+) -> Option<DateTime<Utc>> {
+    if kind != FailureKind::RateLimit {
+        return None;
+    }
+    structured.or_else(|| limit_reset_in_text(message, &Local::now()))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -473,6 +485,7 @@ impl AgentProvider for ClaudeCodeAdapter {
                 test_results: None,
                 error_kind: Some(FailureKind::Timeout),
                 error_message: Some(stderr),
+                limit_resets_at: None,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -490,6 +503,7 @@ impl AgentProvider for ClaudeCodeAdapter {
                 test_results: None,
                 error_kind: None,
                 error_message: None,
+                limit_resets_at: None,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -501,6 +515,7 @@ impl AgentProvider for ClaudeCodeAdapter {
                 parsed.agent_started,
                 &stderr,
             );
+            let limit_resets_at = limit_reset(kind, parsed.limit_resets_at, &message);
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
@@ -511,6 +526,7 @@ impl AgentProvider for ClaudeCodeAdapter {
                 test_results: None,
                 error_kind: Some(kind),
                 error_message: Some(message),
+                limit_resets_at,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -674,6 +690,7 @@ impl AgentProvider for AntigravityAdapter {
                 test_results: None,
                 error_kind: Some(FailureKind::Timeout),
                 error_message: Some(stderr),
+                limit_resets_at: None,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -693,6 +710,7 @@ impl AgentProvider for AntigravityAdapter {
                 // Exit code 0 with an error status still goes to review, but with a warning.
                 error_message: cut_short
                     .or_else(|| parsed.reported_error.as_ref().map(|e| e.message.clone())),
+                limit_resets_at: None,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -712,6 +730,7 @@ impl AgentProvider for AntigravityAdapter {
                 .or_else(|| parsed.reported_error.clone());
             let (kind, message) =
                 describe_failure(code, reported.as_ref(), parsed.agent_started, &stderr);
+            let limit_resets_at = limit_reset(kind, None, &message);
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
@@ -722,6 +741,7 @@ impl AgentProvider for AntigravityAdapter {
                 test_results: None,
                 error_kind: Some(kind),
                 error_message: Some(message),
+                limit_resets_at,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -862,6 +882,7 @@ impl AgentProvider for CodexAdapter {
                 test_results: None,
                 error_kind: Some(FailureKind::Timeout),
                 error_message: Some(stderr),
+                limit_resets_at: None,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -879,6 +900,7 @@ impl AgentProvider for CodexAdapter {
                 test_results: None,
                 error_kind: None,
                 error_message: None,
+                limit_resets_at: None,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -890,6 +912,7 @@ impl AgentProvider for CodexAdapter {
                 parsed.agent_started,
                 &stderr,
             );
+            let limit_resets_at = limit_reset(kind, None, &message);
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
@@ -900,6 +923,7 @@ impl AgentProvider for CodexAdapter {
                 test_results: None,
                 error_kind: Some(kind),
                 error_message: Some(message),
+                limit_resets_at,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -1074,6 +1098,7 @@ impl AgentProvider for MockProvider {
                     test_results: None,
                     error_kind: None,
                     error_message: None,
+                    limit_resets_at: None,
                     usage_metadata: None,
                     provider_session_id: Some(mock_session_id),
                     duration_ms: 10,
@@ -1103,6 +1128,7 @@ impl AgentProvider for MockProvider {
                     test_results: None,
                     error_kind: Some(kind),
                     error_message: Some(message),
+                    limit_resets_at: None,
                     usage_metadata: None,
                     provider_session_id: Some(mock_session_id),
                     duration_ms: 10,
@@ -1136,6 +1162,7 @@ impl AgentProvider for MockProvider {
                     test_results: None,
                     error_kind,
                     error_message,
+                    limit_resets_at: None,
                     usage_metadata: None,
                     provider_session_id: Some(mock_session_id),
                     duration_ms: 10,
@@ -1163,6 +1190,7 @@ impl AgentProvider for MockProvider {
                                 test_results: None,
                                 error_kind: None,
                                 error_message: Some("execution cancelled".to_string()),
+                                limit_resets_at: None,
                                 usage_metadata: None,
                                 provider_session_id: Some(mock_session_id),
                                 duration_ms: 10,
@@ -1181,6 +1209,7 @@ impl AgentProvider for MockProvider {
                     test_results: None,
                     error_kind: None,
                     error_message: None,
+                    limit_resets_at: None,
                     usage_metadata: None,
                     provider_session_id: Some(mock_session_id),
                     duration_ms: delay_ms,
@@ -1541,6 +1570,40 @@ mod tests {
 
     /// Every phrase that used to trigger a provider penalty, written by the agent or its tools.
     #[cfg(unix)]
+    /// The Claude lines are trimmed from claude 2.1.358, run against a local server that refused the
+    /// request as a used-up subscription does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_usage_limit_is_reported() {
+        let claude = |status: &str, code: &str| {
+            format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":1798393142,"rateLimitType":"five_hour"}}}}
+{{"type":"assistant","message":{{"model":"<synthetic>","content":[{{"type":"text","text":"You've hit your 5-hour limit · resets 5:39pm (UTC)"}}]}},"parent_tool_use_id":null,"error":"{code}","api_error_status":null}}
+{{"type":"result","subtype":"success","is_error":true,"api_error_status":null,"terminal_reason":"api_error","result":"x"}}"#
+            )
+        };
+        let reset = DateTime::from_timestamp(1_798_393_142, 0);
+        for (status, code, expected) in [
+            ("rejected", "rate_limit", reset),
+            // The end of a window that still has room is not the end of a limit.
+            ("allowed_warning", "rate_limit", None),
+            ("rejected", "authentication_failed", None),
+        ] {
+            let result = run_fake_cli(Cli::Claude, &claude(status, code), "", "1").await;
+            assert_eq!(result.limit_resets_at, expected, "{status} {code}");
+        }
+
+        let codex = r#"{"type":"thread.started","thread_id":"t"}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again in 3 hours."}}"#;
+        let agy = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 3h0m0s."}}"#;
+        for (cli, stdout) in [(Cli::Codex, codex), (Cli::Agy, agy)] {
+            let result = run_fake_cli(cli, stdout, "", "1").await;
+            assert_eq!(result.error_kind, Some(FailureKind::RateLimit), "{cli:?}");
+            let left = result.limit_resets_at.unwrap() - Utc::now();
+            assert!((10_700..=10_800).contains(&left.num_seconds()), "{cli:?}");
+        }
+    }
+
     const TRICKY: &str = "Fixed the 429 rate limit retry, unauthorized login, billing_error, \
         subscription, insufficient_quota, model_not_found, context length and dns network code. \
         API Error: status 429, usage limit, not logged in";

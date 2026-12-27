@@ -490,6 +490,9 @@ pub struct AgentResult {
     pub test_results: Option<TestSummary>,
     pub error_kind: Option<FailureKind>,
     pub error_message: Option<String>,
+    /// When the usage limit that stopped this run ends, if the CLI said so.
+    #[serde(default)]
+    pub limit_resets_at: Option<DateTime<Utc>>,
     pub usage_metadata: Option<UsageMetadata>,
     #[serde(default)]
     pub provider_session_id: Option<String>,

@@ -58,12 +58,14 @@ Steadloop tracks each provider's availability independently in SQLite so outages
 | :--- | :--- |
 | `AVAILABLE` | Healthy and eligible for routing. |
 | `DEGRADED` | Experiencing intermittent transient errors; deprioritized behind healthy providers. |
-| `RATE_LIMITED` | Subscription quota/rate limit hit; placed in cooldown (`cooldown_until`, respecting `Retry-After` if present, otherwise exponential backoff). |
+| `RATE_LIMITED` | Subscription quota/rate limit hit; placed in cooldown until the time the CLI gave for the reset, or for `rate_limit_cooldown_secs` (5 minutes by default) if it gave none. A cooldown lasts at least 30 seconds. |
 | `AUTH_REQUIRED` | Authentication failed or expired; excluded from routing until user re-authenticates and `health` check passes. |
 | `UNAVAILABLE` | CLI missing, disabled manually, or persistently unreachable. |
 | `UNKNOWN` | Initial state before first health probe. |
 
-Cooldowns are bounded and re-checked automatically once `cooldown_until` expires, preventing repeated hammering of exhausted providers.
+The reset time comes from Claude Code's `rate_limit_event`, or from the error message of Codex and Antigravity. Times that have passed or are more than 31 days away are ignored. If a limit ends early, for example after buying credits, reset the provider's health to use it at once.
+
+A provider is checked again automatically once `cooldown_until` has passed, so an exhausted provider is not retried before then.
 
 ---
 
