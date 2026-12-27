@@ -484,3 +484,29 @@ async fn text_only_roles_reach_review_without_changes() {
     assert_eq!(done.state, TaskState::ReviewRequired);
     assert_eq!(done.last_error, None);
 }
+
+#[tokio::test]
+async fn run_cut_short_after_edits_reaches_review_with_a_warning() {
+    let home = TempDir::new().unwrap();
+    let repo = init_git_repo();
+    let agy = Arc::new(MockProvider::new(ProviderId::Antigravity));
+    agy.push_behavior(MockBehavior::Scripted {
+        events: vec![],
+        succeed: true,
+        output: "partial".into(),
+        error_kind: None,
+        error_message: Some("antigravity stopped before finishing".into()),
+        files_to_write: vec![("part1.txt".into(), "partial\n".into())],
+    });
+    let engine = setup_engine(&home, vec![agy]);
+    engine.refresh_provider_health().await.unwrap();
+
+    let t = engine
+        .submit_task(&make_spec(&repo, RoutingPolicy::Balanced, None))
+        .unwrap();
+    let done = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    let warning = done.last_error.unwrap();
+    assert!(warning.contains("stopped before finishing"), "{warning}");
+    assert!(warning.contains("may be incomplete"), "{warning}");
+}

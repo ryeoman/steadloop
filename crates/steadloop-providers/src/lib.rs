@@ -656,8 +656,15 @@ impl AgentProvider for AntigravityAdapter {
         .await?;
         let duration_ms = started.elapsed().as_millis() as u64;
         let parsed = parser.lock().unwrap();
+        let cut_short = (!parsed.cut_short_by.is_empty()).then(|| {
+            format!(
+                "{} stopped before finishing because a \"{}\" action was denied",
+                self.id(),
+                parsed.cut_short_by.join("\", \"")
+            )
+        });
         let output_text = if parsed.final_text.is_empty() {
-            stdout.clone()
+            cut_short.clone().unwrap_or_else(|| stdout.clone())
         } else {
             parsed.final_text.clone()
         };
@@ -691,7 +698,7 @@ impl AgentProvider for AntigravityAdapter {
                 changed_files: vec![],
                 test_results: None,
                 error_kind: None,
-                error_message: None,
+                error_message: cut_short,
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -1283,6 +1290,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_reports_a_run_cut_short_by_a_denied_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("steadloop-agy-{}", ExecutionId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agy");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let adapter = AntigravityAdapter {
+            binary: bin.to_string_lossy().into_owned(),
+        };
+        let mut req = test_request();
+        req.worktree_path = dir.clone();
+        req.timeout = Duration::from_secs(10);
+        let (_tx, rx) = watch::channel(false);
+        let result = adapter.execute(req, rx).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(result.status, ExecutionStatus::Succeeded);
+        let warning = result.error_message.unwrap();
+        assert!(warning.contains("\"command\" action was denied"), "{warning}");
+        assert_eq!(result.output, warning, "raw JSON must not be the output");
     }
 
     #[test]

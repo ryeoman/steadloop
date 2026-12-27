@@ -408,10 +408,166 @@ pub struct AgyStreamParser {
     pub session_id: Option<String>,
     pub final_text: String,
     pub usage: Option<UsageMetadata>,
+    /// Actions that ended the run because headless mode denied them. Empty when the agent carried
+    /// on after a denial and finished with a reply.
+    pub cut_short_by: Vec<String>,
     active_tools: HashMap<String, String>,
+    last_step_was_tool: bool,
 }
 
 impl AgyStreamParser {
+    /// Handles the `{"event": "...", "<event>": {...}}` envelope that agy 1.6 emits.
+    fn parse_event(&mut self, event: &str, val: &Value, line: &str) -> Vec<AgentEventKind> {
+        let body = val.get(event).unwrap_or(&Value::Null);
+        if let Some(sid) = body.get("conversation_id").and_then(|v| v.as_str()) {
+            self.session_id = Some(sid.to_string());
+        }
+        match event {
+            "init" => vec![AgentEventKind::SessionStarted {
+                model: body
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("antigravity")
+                    .to_string(),
+                provider_session_id: self.session_id.clone(),
+                pid: None,
+            }],
+            "step_update" => self.parse_step(body),
+            "result" => self.parse_envelope_result(body),
+            _ => vec![AgentEventKind::RawLine {
+                stream: OutputStream::Stdout,
+                text: line.to_string(),
+            }],
+        }
+    }
+
+    fn parse_step(&mut self, step: &Value) -> Vec<AgentEventKind> {
+        match step.get("step_type").and_then(|v| v.as_str()) {
+            Some("agent_response") => {
+                let text = step
+                    .get("text_delta")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if text.is_empty() {
+                    return vec![];
+                }
+                if !text.trim().is_empty() {
+                    self.last_step_was_tool = false;
+                }
+                self.final_text.push_str(text);
+                vec![AgentEventKind::AssistantDelta {
+                    text: text.to_string(),
+                    is_thinking: false,
+                }]
+            }
+            Some("tool") => self.parse_tool_step(step),
+            _ => vec![],
+        }
+    }
+
+    fn parse_tool_step(&mut self, step: &Value) -> Vec<AgentEventKind> {
+        self.last_step_was_tool = true;
+        let info = step.get("tool_info").unwrap_or(&Value::Null);
+        let tool_name = step
+            .get("tool_name")
+            .or_else(|| info.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("tool")
+            .to_string();
+        let call_id = step
+            .get("step_index")
+            .and_then(|v| v.as_u64())
+            .map(|i| format!("step-{i}"));
+        let key = call_id.clone().unwrap_or_default();
+
+        let mut out = Vec::new();
+        if !self.active_tools.contains_key(&key) {
+            self.active_tools.insert(key.clone(), tool_name.clone());
+            // agy names the shell command `CommandLine`; the shared helper expects `command`.
+            let mut params = info.get("parameters").cloned();
+            if let Some(Value::Object(map)) = params.as_mut()
+                && let Some(cmd) = map.remove("CommandLine")
+            {
+                map.insert("command".to_string(), cmd);
+            }
+            out.push(build_tool_started(
+                call_id.clone(),
+                tool_name.clone(),
+                params.as_ref(),
+            ));
+        }
+        let state = step.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        if state != "ACTIVE" {
+            self.active_tools.remove(&key);
+            let error = info.get("error").filter(|e| !e.is_null());
+            let output_summary = match error {
+                Some(e) => summarize_value(e.get("message").unwrap_or(e)),
+                None => info.get("output").map(summarize_value).unwrap_or_default(),
+            };
+            out.push(AgentEventKind::ToolCallFinished {
+                call_id,
+                tool_name,
+                ok: state == "DONE" && error.is_none(),
+                output_summary,
+                duration_ms: step
+                    .get("duration_seconds")
+                    .and_then(|v| v.as_f64())
+                    .map(|s| (s * 1000.0) as u64),
+            });
+        }
+        out
+    }
+
+    fn parse_envelope_result(&mut self, result: &Value) -> Vec<AgentEventKind> {
+        let mut out = Vec::new();
+        let response = result
+            .get("response")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !response.trim().is_empty() {
+            if self.final_text.is_empty() {
+                out.push(AgentEventKind::AssistantMessage {
+                    text: response.to_string(),
+                });
+            }
+            self.final_text = response.to_string();
+        }
+        // agy reports SUCCESS and exits 0 even when a denied action stopped it part way.
+        if response.trim().is_empty() || self.last_step_was_tool {
+            self.cut_short_by = result
+                .get("denied_actions")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.get("action").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect();
+        }
+        out.extend(self.record_usage(result.get("usage")));
+        out
+    }
+
+    fn record_usage(&mut self, usage: Option<&Value>) -> Option<AgentEventKind> {
+        let usage = usage?;
+        let input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64());
+        let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64());
+        let cost_usd = usage.get("cost_usd").and_then(|v| v.as_f64());
+        if input_tokens.is_none() && output_tokens.is_none() && cost_usd.is_none() {
+            return None;
+        }
+        self.usage = Some(UsageMetadata {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            notes: None,
+        });
+        Some(AgentEventKind::UsageUpdated {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        })
+    }
+
     pub fn parse_line(&mut self, line: &str) -> Vec<AgentEventKind> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -430,6 +586,10 @@ impl AgyStreamParser {
             .and_then(|v| v.as_str())
         {
             self.session_id = Some(sid.to_string());
+        }
+
+        if let Some(event) = val.get("event").and_then(|v| v.as_str()) {
+            return self.parse_event(event, &val, line);
         }
 
         let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -560,24 +720,7 @@ impl AgyStreamParser {
                         text: res_text.to_string(),
                     });
                 }
-                if let Some(usage) = val.get("usage") {
-                    let input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64());
-                    let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64());
-                    let cost_usd = usage.get("cost_usd").and_then(|v| v.as_f64());
-                    if input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some() {
-                        self.usage = Some(UsageMetadata {
-                            input_tokens,
-                            output_tokens,
-                            cost_usd,
-                            notes: None,
-                        });
-                        out.push(AgentEventKind::UsageUpdated {
-                            input_tokens,
-                            output_tokens,
-                            cost_usd,
-                        });
-                    }
-                }
+                out.extend(self.record_usage(val.get("usage")));
                 out
             }
             _ => vec![AgentEventKind::RawLine {
@@ -819,6 +962,63 @@ mod tests {
         ));
         let evs = p.parse_line("plain text line");
         assert!(matches!(&evs[0], AgentEventKind::RawLine { .. }));
+    }
+
+    // The lines below follow the format of a real agy 1.6.4 run.
+    const AGY_INIT: &str = r#"{"event":"init","conversation_id":"c-1","init":{"cwd":"/w","tools":["run_command"]}}"#;
+
+    #[test]
+    fn agy_envelope_yields_reply_and_tool_events() {
+        let mut p = AgyStreamParser::default();
+        assert!(matches!(
+            &p.parse_line(AGY_INIT)[0],
+            AgentEventKind::SessionStarted { provider_session_id: Some(s), .. } if s == "c-1"
+        ));
+        let evs = p.parse_line(r#"{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}"#);
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEventKind::ToolCallStarted { command: Some(c), .. }] if c == "ls"
+        ));
+        let evs = p.parse_line(r#"{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.5,"tool_info":{"name":"run_command","output":"a.txt"}}}"#);
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEventKind::ToolCallFinished { ok: true, duration_ms: Some(500), .. }]
+        ));
+        for (state, text) in [("ACTIVE", "All "), ("ACTIVE", "done"), ("DONE", "\\n")] {
+            let line = format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":3,"state":"{state}","step_type":"agent_response","text_delta":"{text}"}}}}"#
+            );
+            assert!(matches!(
+                p.parse_line(&line).as_slice(),
+                [AgentEventKind::AssistantDelta { .. }]
+            ));
+        }
+        assert_eq!(p.final_text, "All done\n");
+        let evs = p.parse_line(r#"{"event":"result","result":{"status":"SUCCESS","response":"All done","usage":{"input_tokens":5,"output_tokens":2},"denied_actions":[{"action":"command"}]}}"#);
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEventKind::UsageUpdated { input_tokens: Some(5), .. }]
+        ));
+        assert_eq!(p.final_text, "All done");
+        assert!(p.cut_short_by.is_empty(), "the agent finished its reply");
+    }
+
+    #[test]
+    fn agy_run_ended_by_a_denied_command_is_cut_short() {
+        let mut p = AgyStreamParser::default();
+        p.parse_line(AGY_INIT);
+        p.parse_line(r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Checking."}}"#);
+        let evs = p.parse_line(r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"error":{"type":"TOOL_ERROR","message":"permission denied"}}}}"#);
+        assert!(matches!(
+            evs.as_slice(),
+            [
+                AgentEventKind::ToolCallStarted { .. },
+                AgentEventKind::ToolCallFinished { ok: false, output_summary, .. },
+            ] if output_summary == "permission denied"
+        ));
+        p.parse_line(r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#);
+        assert_eq!(p.cut_short_by, ["command"]);
+        assert_eq!(p.final_text, "Checking.");
     }
 
     #[test]
