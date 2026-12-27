@@ -1485,10 +1485,12 @@ mod tests {
             .unwrap();
         assert!(matches!(
             second,
-            SseFrame::Envelope(StreamEnvelope {
-                payload: steadloop_core::StreamPayload::ResyncRequired(ref rr),
-                ..
-            }) if rr.reason == ResyncReason::EpochChanged
+            SseFrame::Envelope(env)
+                if matches!(
+                    env.payload,
+                    steadloop_core::StreamPayload::ResyncRequired(ref rr)
+                        if rr.reason == ResyncReason::EpochChanged
+                )
         ));
     }
 
@@ -1523,10 +1525,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            if let SseFrame::Envelope(StreamEnvelope {
-                payload: steadloop_core::StreamPayload::ResyncRequired(rr),
-                ..
-            }) = next
+            if let SseFrame::Envelope(env) = next
+                && let steadloop_core::StreamPayload::ResyncRequired(rr) = env.payload
             {
                 assert_eq!(rr.reason, ResyncReason::Lagged);
                 saw_lagged = true;

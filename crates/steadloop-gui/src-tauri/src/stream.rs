@@ -251,13 +251,13 @@ impl Supervisor {
                                 requires_resync || guard.last_sync_at.is_none()
                             };
 
-                            if needs_initial_sync {
-                                if let Err(err) = self.perform_sync_snapshot().await {
-                                    if self.record_failure_and_sleep(&err).await {
-                                        return;
-                                    }
-                                    continue;
+                            if needs_initial_sync
+                                && let Err(err) = self.perform_sync_snapshot().await
+                            {
+                                if self.record_failure_and_sleep(&err).await {
+                                    return;
                                 }
+                                continue;
                             }
 
                             self.consecutive_failures = 0;
@@ -558,12 +558,12 @@ impl Supervisor {
                             guard.epoch = Some(h.epoch);
                             guard.last_frame_at = Some(Utc::now());
                             drop(guard);
-                            if h.requires_resync {
-                                if let Err(err) = self.perform_sync_snapshot().await {
-                                    self.flush_agent_events(&mut agent_buf);
-                                    self.state.write().await.last_error = Some(err);
-                                    return false;
-                                }
+                            if h.requires_resync
+                                && let Err(err) = self.perform_sync_snapshot().await
+                            {
+                                self.flush_agent_events(&mut agent_buf);
+                                self.state.write().await.last_error = Some(err);
+                                return false;
                             }
                             self.emit_state().await;
                         }
@@ -756,6 +756,18 @@ mod tests {
         events: Mutex<Vec<(String, serde_json::Value)>>,
     }
 
+    impl RecordingSink {
+        /// Clones the first payload emitted for `event`, releasing the lock before returning.
+        fn first_payload(&self, event: &str) -> Option<serde_json::Value> {
+            self.events
+                .lock()
+                .expect("sink lock")
+                .iter()
+                .find(|(name, _)| name == event)
+                .map(|(_, payload)| payload.clone())
+        }
+    }
+
     impl EventSink for RecordingSink {
         fn emit_json(&self, event: &str, payload: serde_json::Value) {
             self.events
@@ -918,11 +930,9 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let batch_len = loop {
-            let events = sink.events.lock().expect("lock");
-            if let Some((_, payload)) = events.iter().find(|(name, _)| name == EVENT_AGENT_EVENTS) {
+            if let Some(payload) = sink.first_payload(EVENT_AGENT_EVENTS) {
                 break payload.as_array().map(|a| a.len()).unwrap_or(0);
             }
-            drop(events);
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for coalesced agent_events; events: {:?}",
@@ -980,8 +990,10 @@ mod tests {
             "test-token",
         )));
         let sink = Arc::new(RecordingSink::default());
-        let mut cfg = SupervisorConfig::default();
-        cfg.failures_fallback_threshold = 2;
+        let cfg = SupervisorConfig {
+            failures_fallback_threshold: 2,
+            ..Default::default()
+        };
         let handle = StreamSupervisorHandle::spawn_with_sink(client, sink.clone(), cfg);
 
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -1078,8 +1090,10 @@ mod tests {
             "test-token",
         )));
         let sink = Arc::new(RecordingSink::default());
-        let mut cfg = SupervisorConfig::default();
-        cfg.polling_interval = Duration::from_millis(50);
+        let cfg = SupervisorConfig {
+            polling_interval: Duration::from_millis(50),
+            ..Default::default()
+        };
         let handle = StreamSupervisorHandle::spawn_with_sink(client, sink.clone(), cfg);
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1193,15 +1207,13 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let seqs: Vec<u64> = loop {
-            let events = sink.events.lock().expect("lock");
-            if let Some((_, payload)) = events.iter().find(|(name, _)| name == EVENT_AGENT_EVENTS) {
+            if let Some(payload) = sink.first_payload(EVENT_AGENT_EVENTS) {
                 let arr = payload.as_array().cloned().unwrap_or_default();
                 break arr
                     .iter()
                     .filter_map(|v| v.get("seq").and_then(|s| s.as_u64()))
                     .collect();
             }
-            drop(events);
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for agent_events"

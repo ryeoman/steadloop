@@ -8,7 +8,7 @@ use steadloop_core::{Result, SteadloopError, StreamEnvelope, StreamHello, Stream
 #[derive(Debug, Clone)]
 pub enum SseFrame {
     Hello(StreamHello),
-    Envelope(StreamEnvelope),
+    Envelope(Box<StreamEnvelope>),
     KeepAlive,
 }
 
@@ -192,11 +192,11 @@ fn parse_sse_frame(id: Option<&str>, event: &str, data: &str) -> Result<SseFrame
         SteadloopError::Provider(format!("unknown or malformed SSE payload '{event}': {e}"))
     })?;
 
-    Ok(SseFrame::Envelope(StreamEnvelope {
+    Ok(SseFrame::Envelope(Box::new(StreamEnvelope {
         epoch: epoch.to_string(),
         seq,
         payload,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -225,11 +225,13 @@ mod tests {
         let f3 = sse.next().await.unwrap().unwrap();
         assert!(matches!(
             f3,
-            SseFrame::Envelope(StreamEnvelope {
-                epoch,
-                seq: 5,
-                payload: StreamPayload::ResyncRequired(rr),
-            }) if epoch == "ep-1" && rr.reason == ResyncReason::Lagged
+            SseFrame::Envelope(env)
+                if env.epoch == "ep-1"
+                    && env.seq == 5
+                    && matches!(
+                        env.payload,
+                        StreamPayload::ResyncRequired(ref rr) if rr.reason == ResyncReason::Lagged
+                    )
         ));
 
         assert!(sse.next().await.is_none());
