@@ -373,7 +373,8 @@ async fn run(cli: Cli) -> Result<()> {
 
 fn make_client(cfg: &SteadloopConfig) -> Result<ApiClient> {
     let token = cfg.ensure_auth_token()?;
-    Ok(ApiClient::new(&cfg.api_bind, token))
+    Ok(ApiClient::new(&cfg.api_bind, token)
+        .inside_agent(steadloop_core::started_by_steadloop_agent()))
 }
 
 fn default_providers() -> Vec<Arc<dyn AgentProvider>> {

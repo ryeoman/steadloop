@@ -186,4 +186,4 @@ The v0.1 MCP surface exposes provider-agnostic task orchestration tools:
   | Antigravity | `--mode accept-edits` | File edits in the workspace. A denied shell command ends the run, so the adapter tells the agent to use only its file tools. |
 
   Rules in the user's own CLI settings still apply. A sandbox limits accidents, not a determined attacker: Claude Code's documentation says that its sandbox is not a security boundary.
-- **Recursion protection**: When Steadloop spawns a provider CLI to execute a task, it passes an empty/restricted MCP config and increments `STEADLOOP_DELEGATION_DEPTH` (rejecting nested delegation beyond the configured limit) so a worker agent cannot recursively invoke Steadloop.
+- **Recursion protection**: When Steadloop spawns a provider CLI to execute a task, it passes an empty/restricted MCP config and sets `STEADLOOP_DELEGATION_DEPTH`. The `steadloop` CLI and its MCP server refuse to submit, resume or hand off tasks when they inherit that variable, so a worker agent cannot set off a chain of tasks. Codex does not pass its environment on to MCP servers, so this check does not cover its MCP tools.
