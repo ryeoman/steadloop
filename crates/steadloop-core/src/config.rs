@@ -48,6 +48,14 @@ fn default_cancel_grace_secs() -> u64 {
     3
 }
 
+fn default_check_timeout_secs() -> u64 {
+    1800
+}
+
+fn default_max_check_repairs() -> u32 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteadloopConfig {
     pub home_dir: PathBuf,
@@ -83,6 +91,12 @@ pub struct SteadloopConfig {
     pub shutdown_drain_secs: u64,
     #[serde(default = "default_cancel_grace_secs")]
     pub cancel_grace_secs: u64,
+    /// How long a project's setup or check command may run.
+    #[serde(default = "default_check_timeout_secs")]
+    pub check_timeout_secs: u64,
+    /// How often failed checks go back to an agent before a person has to look.
+    #[serde(default = "default_max_check_repairs")]
+    pub max_check_repairs: u32,
 }
 
 impl SteadloopConfig {
@@ -122,6 +136,8 @@ impl SteadloopConfig {
             sse_keepalive_secs: default_sse_keepalive_secs(),
             shutdown_drain_secs: default_shutdown_drain_secs(),
             cancel_grace_secs: default_cancel_grace_secs(),
+            check_timeout_secs: default_check_timeout_secs(),
+            max_check_repairs: default_max_check_repairs(),
         }
     }
 
@@ -193,5 +209,7 @@ mod tests {
         assert_eq!(cfg.sse_keepalive_secs, 15);
         assert_eq!(cfg.shutdown_drain_secs, 15);
         assert_eq!(cfg.cancel_grace_secs, 3);
+        assert_eq!(cfg.check_timeout_secs, 1800);
+        assert_eq!(cfg.max_check_repairs, 2);
     }
 }

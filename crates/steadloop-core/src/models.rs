@@ -201,6 +201,7 @@ pub enum BlockedReason {
     MissingWorktree,
     ManualPause,
     NoChanges,
+    SetupFailed,
 }
 
 impl BlockedReason {
@@ -222,6 +223,7 @@ impl BlockedReason {
             BlockedReason::MissingWorktree => "missing_worktree",
             BlockedReason::ManualPause => "manual_pause",
             BlockedReason::NoChanges => "no_changes",
+            BlockedReason::SetupFailed => "setup_failed",
         }
     }
 }
@@ -370,6 +372,45 @@ pub struct CheckpointProgress {
     pub criteria: Vec<CriterionProgress>,
     /// The end of the last working agent's reply.
     pub last_message: Option<String>,
+    /// The last time Steadloop itself ran the project's setup command to its end.
+    pub last_setup: Option<CheckRun>,
+    /// The last time Steadloop itself ran the project's check command to its end.
+    pub last_check: Option<CheckRun>,
+    /// How often the check command failed since the user's last message.
+    pub failed_checks: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    Setup,
+    Check,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    TimedOut,
+    /// The shell could not start the command, so this says nothing about the work.
+    CouldNotRun,
+}
+
+/// One of the project's own commands, run by Steadloop. Unlike a [`TestRun`], no agent had a hand
+/// in reporting the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRun {
+    pub kind: CheckKind,
+    pub command: String,
+    pub outcome: CheckOutcome,
+    pub exit_code: Option<i32>,
+    pub summary: String,
+    /// The end of the command's output.
+    pub output: String,
+    pub duration_ms: u64,
+    pub attempt_number: u32,
+    pub finished_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -461,6 +502,12 @@ pub struct ProjectRecord {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub run_command: Option<String>,
+    /// Prepares a new worktree before the first agent starts, such as `npm ci`.
+    #[serde(default)]
+    pub setup_command: Option<String>,
+    /// Decides whether finished work is good enough for review, such as `npm test`.
+    #[serde(default)]
+    pub check_command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,6 +633,14 @@ pub enum AgentEventKind {
         reason: String,
         failure_kind: Option<FailureKind>,
     },
+    /// Steadloop, not the agent, started one of the project's commands.
+    CheckStarted {
+        check: CheckKind,
+        command: String,
+    },
+    CheckFinished {
+        run: CheckRun,
+    },
     SessionFinished {
         status: ExecutionStatus,
         duration_ms: u64,
@@ -609,6 +664,8 @@ impl AgentEventKind {
             AgentEventKind::ToolCallFinished { .. } => "tool_call_finished",
             AgentEventKind::UsageUpdated { .. } => "usage_updated",
             AgentEventKind::HandoffTriggered { .. } => "handoff_triggered",
+            AgentEventKind::CheckStarted { .. } => "check_started",
+            AgentEventKind::CheckFinished { .. } => "check_finished",
             AgentEventKind::SessionFinished { .. } => "session_finished",
             AgentEventKind::RawLine { .. } => "raw_line",
         }

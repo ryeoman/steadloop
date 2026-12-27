@@ -8,15 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use steadloop_core::{
-    AgentEvent, AgentEventKind, BlockedReason, Checkpoint, CheckpointId, CheckpointProgress,
-    CriterionState, ExecutionId, ExecutionRecord, ExecutionStatus, FailureKind, IntegrationCheck,
-    IntegrationResult, IntegrationStrategy, LiveSessionSnapshot, ProjectRecord,
-    ProviderHealthRecord, ProviderId, ProviderState, Result, SessionPhase, SteadloopConfig,
-    SteadloopError, StreamPayload, SyncSnapshot, TaskConflictInfo, TaskId, TaskRecord, TaskSpec,
-    TaskState, TestOutcome, TestSummary, UsageMetadata, WorktreeCleanupResult,
-    progress_from_events, progress_note_instructions, redact_secrets, truncate_utf8,
-    unconfirmed_criteria_note,
+    AgentEvent, AgentEventKind, BlockedReason, CheckKind, CheckOutcome, CheckRun, Checkpoint,
+    CheckpointId, CheckpointProgress, CriterionState, ExecutionId, ExecutionRecord,
+    ExecutionStatus, FailureKind, IntegrationCheck, IntegrationResult, IntegrationStrategy,
+    LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord, ProviderId, ProviderState, Result,
+    SessionPhase, SteadloopConfig, SteadloopError, StreamPayload, SyncSnapshot, TaskConflictInfo,
+    TaskId, TaskRecord, TaskSpec, TaskState, TestOutcome, TestSummary, UsageMetadata,
+    WorktreeCleanupResult, failed_check_note, judge_check, keep_end, progress_from_events,
+    progress_note_instructions, redact_secrets, truncate_utf8, unconfirmed_criteria_note,
 };
+use steadloop_providers::project_command::ProjectCommand;
 use steadloop_providers::{AgentProvider, ExecutionRequest, ProviderStreamEvent};
 use steadloop_router::TaskRouter;
 use steadloop_storage::Storage;
@@ -853,6 +854,25 @@ impl RuntimeEngine {
         Ok(proj)
     }
 
+    /// Changes the setup and check commands that are given. A blank one is removed.
+    pub fn set_project_checks(
+        &self,
+        id: &str,
+        setup_command: Option<&str>,
+        check_command: Option<&str>,
+    ) -> Result<ProjectRecord> {
+        let _guard = self
+            .commit_publish_lock
+            .lock()
+            .expect("commit_publish_lock poisoned");
+        let proj = self
+            .storage
+            .set_project_checks(id, setup_command, check_command)?;
+        self.event_hub
+            .publish(StreamPayload::ProjectUpdated(proj.clone()));
+        Ok(proj)
+    }
+
     pub fn compute_task_conflicts(&self) -> Result<HashMap<String, TaskConflictInfo>> {
         let tasks = self.storage.list_tasks(None)?;
         let mut by_repo: HashMap<PathBuf, Vec<(String, Vec<String>)>> = HashMap::new();
@@ -1149,6 +1169,81 @@ impl RuntimeEngine {
         }
     }
 
+    /// Runs one of the project's commands in the task's worktree and records the result as an
+    /// event. Returns `None` if the run was cancelled.
+    async fn run_project_command(
+        &self,
+        task: &TaskRecord,
+        exec_id: &ExecutionId,
+        provider: &ProviderId,
+        worktree: &Path,
+        (kind, command): (CheckKind, &str),
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Option<CheckRun>> {
+        let record = async |kind| {
+            record_and_broadcast_event(
+                &self.storage,
+                &self.live_sessions,
+                &self.event_bus,
+                &self.event_hub,
+                &task.id,
+                exec_id,
+                task.attempt_count,
+                provider,
+                kind,
+            )
+            .await
+        };
+        record(AgentEventKind::CheckStarted {
+            check: kind,
+            command: command.to_string(),
+        })
+        .await?;
+        self.append_task_log(&task.id, &format!("Steadloop runs `{command}`"));
+
+        let ended = ProjectCommand {
+            command,
+            worktree,
+            timeout: Duration::from_secs(self.config.check_timeout_secs),
+            cancel_grace: Duration::from_secs(self.config.cancel_grace_secs),
+            billing: &self.config.billing,
+            log_path: &self.task_log_path(&task.id),
+        }
+        .run(cancel_rx)
+        .await;
+        let (outcome, exit_code, summary, output, duration) = match ended {
+            Ok(None) => return Ok(None),
+            Ok(Some(end)) => {
+                let (outcome, summary) = judge_check(end.exit_code, end.timed_out, &end.output);
+                (outcome, end.exit_code, summary, end.output, end.duration)
+            }
+            Err(e) => (
+                CheckOutcome::CouldNotRun,
+                None,
+                e.to_string(),
+                String::new(),
+                Duration::ZERO,
+            ),
+        };
+        let run = CheckRun {
+            kind,
+            command: redact_secrets(command),
+            outcome,
+            exit_code,
+            summary: redact_secrets(&summary),
+            output: keep_end(&redact_secrets(output.trim_end()), MAX_CHECK_OUTPUT_BYTES),
+            duration_ms: duration.as_millis() as u64,
+            attempt_number: task.attempt_count,
+            finished_at: Utc::now(),
+        };
+        self.append_task_log(
+            &task.id,
+            &format!("`{command}` ended: {outcome:?} ({})", run.summary),
+        );
+        record(AgentEventKind::CheckFinished { run: run.clone() }).await?;
+        Ok(Some(run))
+    }
+
     pub async fn dispatch_ready_dependents(self: &Arc<Self>, completed_id: &TaskId) -> Result<()> {
         let dependents = self.storage.list_dependent_tasks(completed_id)?;
         for dep in dependents {
@@ -1314,14 +1409,19 @@ impl RuntimeEngine {
                 );
             }
 
-            let wt_info = {
+            let (wt_info, wt_is_new) = {
                 let _wt_guard = self.worktree_lock.lock().await;
-                self.worktrees.ensure_task_worktree(
+                let existed = task.worktree_path.as_ref().is_some_and(|p| p.exists());
+                let info = self.worktrees.ensure_task_worktree(
                     &task.repo_path,
                     &task.id,
                     task.base_branch.as_deref(),
-                )?
+                )?;
+                (info, !existed)
             };
+            let project = self.storage.project_for_repo(&task.repo_path)?;
+            let setup_command = project.as_ref().and_then(|p| p.setup_command.as_deref());
+            let check_command = project.as_ref().and_then(|p| p.check_command.as_deref());
             if task.worktree_path.is_none() {
                 self.storage.set_task_worktree(
                     &task.id,
@@ -1403,7 +1503,7 @@ impl RuntimeEngine {
                 .as_ref()
                 .map(|c| c.changed_files.len())
                 .unwrap_or(0);
-            let prompt = build_prompt(&task, latest_cp.as_ref());
+            let prompt = build_prompt(&task, latest_cp.as_ref(), check_command);
             let exec_id = ExecutionId::new();
             let started_at = Utc::now();
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1532,10 +1632,73 @@ impl RuntimeEngine {
                 task_id: task.id.clone(),
             };
 
+            if let Some(command) = setup_command
+                && (wt_is_new || !setup_is_done(&self.collect_progress(&task)?, command))
+                && let Some(run) = self
+                    .run_project_command(
+                        &task,
+                        &exec_id,
+                        &decision.provider,
+                        &wt_info.worktree_path,
+                        (CheckKind::Setup, command),
+                        cancel_rx.clone(),
+                    )
+                    .await?
+                && let Some(note) = failed_check_note(&run)
+            {
+                // An agent would spend its quota in a worktree where nothing can run.
+                drop(active_run_guard);
+                drop(req);
+                let _ = consumer_handle.await;
+                self.storage.save_execution(&ExecutionRecord {
+                    id: exec_id.clone(),
+                    task_id: task.id.clone(),
+                    provider: decision.provider.clone(),
+                    model: model_label.clone(),
+                    status: ExecutionStatus::Failed,
+                    failure_kind: None,
+                    output: run.output,
+                    changed_files: vec![],
+                    duration_ms: run.duration_ms,
+                    attempt_number: task.attempt_count,
+                    provider_session_id: None,
+                    pid: None,
+                    started_at,
+                    finished_at: Some(run.finished_at),
+                })?;
+                let msg = format!("{note} No agent was started. Fix it, then resume the task.");
+                let _ = record_and_broadcast_event(
+                    &self.storage,
+                    &self.live_sessions,
+                    &self.event_bus,
+                    &self.event_hub,
+                    task_id,
+                    &exec_id,
+                    task.attempt_count,
+                    &decision.provider,
+                    AgentEventKind::SessionFinished {
+                        status: ExecutionStatus::Failed,
+                        duration_ms: run.duration_ms,
+                        error: Some(msg.clone()),
+                    },
+                )
+                .await;
+                self.live_sessions.write().await.remove(task_id);
+                if self.storage.get_task(task_id)?.state == TaskState::Cancelled {
+                    return self.storage.get_task(task_id);
+                }
+                return self.block_task_with_reason(
+                    task_id,
+                    BlockedReason::SetupFailed,
+                    Some(&msg),
+                );
+            }
+
             // Guard against shutdown, cancel, pause, or handoff arriving between Running transition and provider.execute().
             let current_task = self.storage.get_task(task_id)?;
             let shutting_down = self.shutting_down.load(std::sync::atomic::Ordering::SeqCst);
-            if shutting_down || current_task.state != TaskState::Running {
+            let preempted = *cancel_rx.borrow();
+            if shutting_down || preempted || current_task.state != TaskState::Running {
                 let preemption = self
                     .active_runs
                     .lock()
@@ -1720,7 +1883,44 @@ impl RuntimeEngine {
                 .worktrees
                 .content_fingerprint(&wt_info.worktree_path)
                 .ok();
-            let exec_res = provider.execute(req, cancel_rx).await;
+            let result = provider.execute(req, cancel_rx.clone()).await?;
+            let _ = consumer_handle.await;
+            let finished_at = Utc::now();
+            let snap = self.worktrees.inspect_worktree(&wt_info.worktree_path)?;
+            // Compared before the checks run, because those may write files too.
+            let files_unchanged = fingerprint_before.is_some()
+                && fingerprint_before
+                    == self
+                        .worktrees
+                        .content_fingerprint(&wt_info.worktree_path)
+                        .ok();
+
+            // The run stays active meanwhile, so it can still be cancelled, paused or handed off.
+            let mut check_run = None;
+            if let Some(command) = check_command
+                && result.status == ExecutionStatus::Succeeded
+                && !*cancel_rx.borrow()
+                && self
+                    .worktrees
+                    .has_task_changes(
+                        &task.repo_path,
+                        &wt_info.worktree_path,
+                        task.base_branch.as_deref(),
+                    )
+                    .unwrap_or(true)
+            {
+                check_run = self
+                    .run_project_command(
+                        &task,
+                        &exec_id,
+                        &decision.provider,
+                        &wt_info.worktree_path,
+                        (CheckKind::Check, command),
+                        cancel_rx.clone(),
+                    )
+                    .await?;
+            }
+
             let preemption = self
                 .active_runs
                 .lock()
@@ -1728,10 +1928,6 @@ impl RuntimeEngine {
                 .remove(task_id)
                 .and_then(|r| r.intent);
             drop(active_run_guard);
-            let result = exec_res?;
-            let _ = consumer_handle.await;
-            let finished_at = Utc::now();
-            let snap = self.worktrees.inspect_worktree(&wt_info.worktree_path)?;
 
             if result.status == ExecutionStatus::Succeeded
                 || snap.changed_files.len() > prev_changed_files_len
@@ -1771,12 +1967,7 @@ impl RuntimeEngine {
             // their edits were denied.
             let no_change_note = if effective_status == ExecutionStatus::Succeeded
                 && task.role.expects_file_changes()
-                && fingerprint_before.is_some()
-                && fingerprint_before
-                    == self
-                        .worktrees
-                        .content_fingerprint(&wt_info.worktree_path)
-                        .ok()
+                && files_unchanged
             {
                 Some(format!(
                     "{} finished without changing any files",
@@ -1997,8 +2188,80 @@ impl RuntimeEngine {
 
             if result.status == ExecutionStatus::Succeeded {
                 // The run ending cleanly says nothing about whether the work is finished.
-                let criteria_note =
-                    unconfirmed_criteria_note(&self.collect_progress(&task)?.criteria);
+                let progress = self.collect_progress(&task)?;
+                let check_note = check_run.as_ref().and_then(failed_check_note);
+                if let Some(note) = &check_note
+                    && check_run
+                        .as_ref()
+                        .is_some_and(|r| r.outcome != CheckOutcome::CouldNotRun)
+                    && progress.failed_checks <= self.config.max_check_repairs
+                    // An agent that saw the failure and changed nothing won't do better next time.
+                    && !(files_unchanged && progress.failed_checks > 1)
+                {
+                    self.append_task_log(
+                        task_id,
+                        &format!(
+                            "{note} Sending it back to an agent (try {} of {}).",
+                            progress.failed_checks, self.config.max_check_repairs
+                        ),
+                    );
+                    let cp = self.new_checkpoint(
+                        &task,
+                        Some(decision.provider.clone()),
+                        Some(result.model.clone()),
+                        snap,
+                        format!(
+                            "{} ({}) finished, but the project's checks did not pass.",
+                            decision.provider, result.model
+                        ),
+                        "Fix the cause of the failed checks.",
+                        Some(FailureKind::ToolOrTaskFailure),
+                        Some(note.clone()),
+                    )?;
+                    self.storage.save_checkpoint(&cp)?;
+                    for state in [TaskState::Checkpointing, TaskState::Handoff] {
+                        self.transition_and_publish(
+                            task_id,
+                            state,
+                            None,
+                            None,
+                            Some(note),
+                            false,
+                            false,
+                        )?;
+                    }
+                    // Repairs have their own limit.
+                    self.bypass_max_handoffs
+                        .lock()
+                        .expect("bypass_max_handoffs poisoned")
+                        .insert(task.id.clone());
+                    // The agent that did the work goes first, if it still can.
+                    if self
+                        .router
+                        .select_provider_with_override(
+                            &task,
+                            &self.storage.list_provider_health()?,
+                            &excluded,
+                            Some(&decision.provider),
+                        )
+                        .is_ok()
+                    {
+                        self.pending_overrides
+                            .lock()
+                            .expect("pending_overrides poisoned")
+                            .insert(task.id.clone(), decision.provider.clone());
+                    }
+                    transient_retries_on_current = 0;
+                    continue;
+                }
+                let check_note = check_note.map(|note| match progress.failed_checks {
+                    0 | 1 => note,
+                    n => format!(
+                        "{note} An agent already tried to fix this {} time(s).",
+                        n - 1
+                    ),
+                });
+                let criteria_note = unconfirmed_criteria_note(&progress.criteria);
                 if let Some(note) = no_change_note {
                     // Earlier attempts may have left work that still needs a review.
                     // If that can't be determined, let a person decide in review.
@@ -2012,8 +2275,8 @@ impl RuntimeEngine {
                         .unwrap_or(true)
                     {
                         let mut msg = format!("{note}. The diff is from earlier attempts.");
-                        if let Some(criteria_note) = criteria_note {
-                            msg = format!("{msg} {criteria_note}");
+                        for note in check_note.into_iter().chain(criteria_note) {
+                            msg = format!("{msg} {note}");
                         }
                         self.append_task_log(task_id, &format!("{msg} Entering ReviewRequired."));
                         return self.transition_and_publish(
@@ -2036,11 +2299,14 @@ impl RuntimeEngine {
                         Some(&msg),
                     );
                 }
-                let warnings: Vec<String> = result
-                    .error_message
-                    .as_ref()
-                    .map(|w| format!("{w}. The work may be incomplete."))
+                let warnings: Vec<String> = check_note
                     .into_iter()
+                    .chain(
+                        result
+                            .error_message
+                            .as_ref()
+                            .map(|w| format!("{w}. The work may be incomplete.")),
+                    )
                     .chain(criteria_note)
                     .collect();
                 let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
@@ -2238,7 +2504,15 @@ fn cooldown_end(
         .max(soonest)
 }
 
+/// Whether this worktree was already prepared with `command`.
+fn setup_is_done(progress: &CheckpointProgress, command: &str) -> bool {
+    progress.last_setup.as_ref().is_some_and(|run| {
+        run.outcome == CheckOutcome::Passed && run.command == redact_secrets(command)
+    })
+}
+
 const MAX_LIMIT_DAYS: i64 = 31;
+const MAX_CHECK_OUTPUT_BYTES: usize = 8_192;
 const MAX_EVENT_FIELD_BYTES: usize = 16_384;
 
 fn clean_field(s: &str) -> String {
@@ -2334,6 +2608,12 @@ fn sanitize_event_kind(kind: AgentEventKind) -> AgentEventKind {
             duration_ms,
             error: error.map(|e| clean_field(&e)),
         },
+        AgentEventKind::CheckStarted { check, command } => AgentEventKind::CheckStarted {
+            check,
+            command: clean_field(&command),
+        },
+        // Cleaned when it was made.
+        AgentEventKind::CheckFinished { run } => AgentEventKind::CheckFinished { run },
         AgentEventKind::RawLine { stream, text } => AgentEventKind::RawLine {
             stream,
             text: clean_field(&text),
@@ -2431,6 +2711,14 @@ fn apply_event_to_snapshot(snap: &mut LiveSessionSnapshot, event: &AgentEvent) {
                 SessionPhase::Failed
             };
             snap.current_activity = format!("Session {:?}", status);
+        }
+        AgentEventKind::CheckStarted { command, .. } => {
+            snap.phase = SessionPhase::Waiting;
+            snap.current_activity = truncate_utf8(&format!("Steadloop runs {command}"), 120);
+        }
+        AgentEventKind::CheckFinished { run } => {
+            snap.current_activity =
+                truncate_utf8(&format!("{}: {}", run.command, run.summary), 120);
         }
         AgentEventKind::RawLine { .. } => {}
     }
@@ -2585,7 +2873,11 @@ fn spawn_event_consumer(
     })
 }
 
-fn build_prompt(task: &TaskRecord, checkpoint: Option<&Checkpoint>) -> String {
+fn build_prompt(
+    task: &TaskRecord,
+    checkpoint: Option<&Checkpoint>,
+    check_command: Option<&str>,
+) -> String {
     let mut prompt = format!(
         "Task: {}\nRole: {}\n\nInstructions:\n{}\n",
         task.title, task.role, task.prompt
@@ -2599,6 +2891,14 @@ fn build_prompt(task: &TaskRecord, checkpoint: Option<&Checkpoint>) -> String {
     prompt.push_str(&progress_note_instructions(
         !task.acceptance_criteria.is_empty(),
     ));
+    if let Some(command) = check_command {
+        prompt.push_str(&format!(
+            "\nProject Checks:\n\
+            After you finish, Steadloop runs this in the worktree, and the work only counts as \
+            finished if it passes:\n{command}\n\
+            Run it yourself first if you can. Never delete, skip or weaken tests to make it pass.\n"
+        ));
+    }
     if let Some(cp) = checkpoint {
         prompt.push_str(&handoff_section(cp));
     }
@@ -2648,6 +2948,23 @@ fn handoff_section(cp: &Checkpoint) -> String {
             out.push_str(" [files were edited after this run]");
         }
         out.push('\n');
+    }
+
+    if let Some(run) = &cp.progress.last_check {
+        out.push_str("\nLast Checks Run By Steadloop (files may have changed since):\n");
+        match failed_check_note(run) {
+            None => out.push_str(&format!("- PASSED: `{}` ({})\n", run.command, run.summary)),
+            Some(note) => {
+                out.push_str(&format!("- {note}\nThe end of the output:\n"));
+                for line in run.output.lines() {
+                    out.push_str(&format!("> {line}\n"));
+                }
+                out.push_str(
+                    "Fix the cause. If a failure has nothing to do with this task, leave it \
+                     alone and say so in your reply.\n",
+                );
+            }
+        }
     }
 
     if !cp.progress.criteria.is_empty() {

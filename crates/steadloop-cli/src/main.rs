@@ -3,10 +3,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
-use steadloop_api::{AddProjectRequest, ApiClient, ApiState, build_router};
+use steadloop_api::{
+    AddProjectRequest, ApiClient, ApiState, SetProjectChecksRequest, build_router,
+};
 use steadloop_core::{
-    AgentEventKind, AgentRole, CriterionState, EffortLevel, IntegrationStrategy, ProviderId,
-    RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec, UpdateCheckState,
+    AgentEventKind, AgentRole, CheckOutcome, CriterionState, EffortLevel, IntegrationStrategy,
+    ProjectRecord, ProviderId, RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec,
+    TestOutcome, UpdateCheckState,
 };
 use steadloop_hosts::{
     AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration, GenericMcpIntegration,
@@ -191,11 +194,38 @@ enum ProjectAction {
         path: PathBuf,
         #[arg(long)]
         default_branch: Option<String>,
+        #[command(flatten)]
+        checks: ProjectChecksArgs,
     },
     List,
+    /// Change the commands that Steadloop runs in the worktree of each task
+    Set {
+        id_or_name: String,
+        #[command(flatten)]
+        checks: ProjectChecksArgs,
+    },
     Remove {
         id_or_name: String,
     },
+}
+
+#[derive(clap::Args)]
+struct ProjectChecksArgs {
+    /// Prepares a new worktree before an agent starts, such as "npm ci" ("" removes it)
+    #[arg(long, value_name = "COMMAND")]
+    setup: Option<String>,
+    /// Must pass before work counts as finished, such as "npm test" ("" removes it)
+    #[arg(long, value_name = "COMMAND")]
+    check: Option<String>,
+}
+
+impl ProjectChecksArgs {
+    fn into_request(self) -> Option<SetProjectChecksRequest> {
+        (self.setup.is_some() || self.check.is_some()).then_some(SetProjectChecksRequest {
+            setup_command: self.setup,
+            check_command: self.check,
+        })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -831,6 +861,38 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
                 if let Some(ref note) = detail.task.last_error {
                     println!("  Note: {note}");
                 }
+                if detail.progress.is_some() {
+                    println!("  Checked by Steadloop:");
+                    match (&detail.check, &detail.check_command) {
+                        (Some(run), _) => {
+                            let outcome = match run.outcome {
+                                CheckOutcome::Passed => "passed",
+                                CheckOutcome::Failed => "failed",
+                                CheckOutcome::TimedOut => "timed out",
+                                CheckOutcome::CouldNotRun => "could not run",
+                            };
+                            println!("    {outcome}: {} ({})", run.command, run.summary);
+                        }
+                        (None, Some(command)) => println!("    not run: {command}"),
+                        (None, None) => println!("    nothing, no check command is set"),
+                    }
+                    println!("  Claimed by the agent:");
+                    if detail
+                        .progress
+                        .iter()
+                        .all(|p| p.last_test_results.is_empty() && p.criteria.is_empty())
+                    {
+                        println!("    no test runs or acceptance criteria");
+                    }
+                }
+                for run in detail.progress.iter().flat_map(|p| &p.last_test_results) {
+                    let outcome = match run.outcome {
+                        TestOutcome::Passed => "passed",
+                        TestOutcome::Failed => "failed",
+                        TestOutcome::Unknown => "unknown",
+                    };
+                    println!("    Tests {outcome}: {} ({})", run.command, run.summary);
+                }
                 for (i, c) in detail.progress.iter().flat_map(|p| &p.criteria).enumerate() {
                     let state = match c.state {
                         CriterionState::Met => "reported met",
@@ -839,7 +901,7 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
                     };
                     let note = c.note.as_ref().map(|n| format!(" ({n})"));
                     println!(
-                        "  Criterion {} {state}: {}{}",
+                        "    Criterion {} {state}: {}{}",
                         i + 1,
                         c.criterion,
                         note.unwrap_or_default()
@@ -998,16 +1060,21 @@ async fn handle_project(
             name,
             path,
             default_branch,
+            checks,
         } => {
-            let proj = client
+            let mut proj = client
                 .add_project(&AddProjectRequest {
                     name,
                     repo_path: std::fs::canonicalize(&path).unwrap_or(path),
                     default_branch,
                 })
                 .await?;
+            if let Some(req) = checks.into_request() {
+                proj = client.set_project_checks(proj.id.as_str(), &req).await?;
+            }
             print_out(&proj, json_out, || {
-                println!("Added project {} ({})", proj.name, proj.id)
+                println!("Added project {} ({})", proj.name, proj.id);
+                print_project_checks(&proj);
             });
         }
         ProjectAction::List => {
@@ -1015,7 +1082,25 @@ async fn handle_project(
             print_out(&list, json_out, || {
                 for p in &list {
                     println!("{} | {} | {}", p.id, p.name, p.repo_path.display());
+                    print_project_checks(p);
                 }
+            });
+        }
+        ProjectAction::Set { id_or_name, checks } => {
+            let Some(req) = checks.into_request() else {
+                anyhow::bail!("nothing to change: pass --setup or --check");
+            };
+            let projects = client.list_projects().await?;
+            let id = projects
+                .iter()
+                .find(|p| p.id.as_str() == id_or_name)
+                .or_else(|| projects.iter().find(|p| p.name == id_or_name))
+                .map(|p| p.id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("project {id_or_name} not found"))?;
+            let proj = client.set_project_checks(id, &req).await?;
+            print_out(&proj, json_out, || {
+                println!("Updated project {} ({})", proj.name, proj.id);
+                print_project_checks(&proj);
             });
         }
         ProjectAction::Remove { id_or_name } => {
@@ -1024,6 +1109,17 @@ async fn handle_project(
         }
     }
     Ok(())
+}
+
+fn print_project_checks(project: &ProjectRecord) {
+    println!(
+        "  Setup: {}",
+        project.setup_command.as_deref().unwrap_or("not set")
+    );
+    println!(
+        "  Check: {}",
+        project.check_command.as_deref().unwrap_or("not set")
+    );
 }
 
 fn select_hosts(host: HostArg) -> Vec<Box<dyn HostIntegration>> {
@@ -1227,6 +1323,10 @@ fn format_event_human(kind: &AgentEventKind) -> String {
             Some(e) => format!("Session {:?} ({}ms): {e}", status, duration_ms),
             None => format!("Session {:?} ({}ms)", status, duration_ms),
         },
+        AgentEventKind::CheckStarted { command, .. } => format!("Steadloop runs: {command}"),
+        AgentEventKind::CheckFinished { run } => {
+            format!("Steadloop ran: {} ({})", run.command, run.summary)
+        }
         AgentEventKind::RawLine { stream, text } => format!("[{:?}] {text}", stream),
     }
 }

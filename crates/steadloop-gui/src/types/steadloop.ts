@@ -43,7 +43,8 @@ export type BlockedReason =
   | "max_handoffs_reached"
   | "missing_worktree"
   | "manual_pause"
-  | "no_changes";
+  | "no_changes"
+  | "setup_failed";
 
 export type ProviderState =
   | "AVAILABLE"
@@ -143,6 +144,8 @@ export type AgentEventKind =
       duration_ms: number;
       error: string | null;
     }
+  | { type: "check_started"; check: CheckKind; command: string }
+  | { type: "check_finished"; run: CheckRun }
   | { type: "raw_line"; stream: "stdout" | "stderr"; text: string };
 
 export interface AgentEvent {
@@ -228,6 +231,22 @@ export interface CriterionProgress {
   attempt_number: number | null;
 }
 
+export type CheckKind = "setup" | "check";
+export type CheckOutcome = "passed" | "failed" | "timed_out" | "could_not_run";
+
+/** One of the project's own commands, run by Steadloop rather than by an agent. */
+export interface CheckRun {
+  kind: CheckKind;
+  command: string;
+  outcome: CheckOutcome;
+  exit_code: number | null;
+  summary: string;
+  output: string;
+  duration_ms: number;
+  attempt_number: number;
+  finished_at: string;
+}
+
 export interface CheckpointProgress {
   completed_steps: string[];
   last_test_results: TestRun[];
@@ -281,6 +300,8 @@ export interface TaskDetailResponse {
   worktree_snapshot: WorktreeSnapshot | null;
   live_session: LiveSessionSnapshot | null;
   progress?: CheckpointProgress | null;
+  check_command?: string | null;
+  check?: CheckRun | null;
 }
 
 export interface TaskLogsResponse {
@@ -325,6 +346,8 @@ export interface ProjectRecord {
   default_branch: string | null;
   created_at: string;
   run_command?: string | null;
+  setup_command?: string | null;
+  check_command?: string | null;
 }
 
 export interface DaemonStatus {

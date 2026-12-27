@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use steadloop_api::{
-    AddProjectRequest, ApiClient, DaemonStatus, TaskDetailResponse, TaskEventsResponse,
-    TaskLogsResponse,
+    AddProjectRequest, ApiClient, DaemonStatus, SetProjectChecksRequest, TaskDetailResponse,
+    TaskEventsResponse, TaskLogsResponse,
 };
 use steadloop_core::{
     Checkpoint, ExecutionRecord, IntegrationCheck, IntegrationResult, IntegrationStrategy,
@@ -319,6 +319,27 @@ async fn set_project_run_command(
 }
 
 #[tauri::command]
+async fn set_project_checks(
+    state: State<'_, GuiState>,
+    id: String,
+    setup_command: Option<String>,
+    check_command: Option<String>,
+) -> Result<ProjectRecord, String> {
+    state
+        .client()
+        .await
+        .set_project_checks(
+            &id,
+            &SetProjectChecksRequest {
+                setup_command,
+                check_command,
+            },
+        )
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 async fn run_project_command(state: State<'_, GuiState>, project_id: String) -> Result<(), String> {
     let client = state.client().await;
     let projects = client.list_projects().await.map_err(err_str)?;
@@ -536,6 +557,7 @@ pub fn run() {
             get_repo_summary,
             get_task_conflicts,
             set_project_run_command,
+            set_project_checks,
             run_project_command,
             open_in_terminal,
             open_in_finder,

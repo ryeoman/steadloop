@@ -1,4 +1,5 @@
 pub mod failure;
+pub mod project_command;
 pub mod stream_parsers;
 
 use async_trait::async_trait;
@@ -77,8 +78,12 @@ pub fn apply_billing_and_recursion_env(cmd: &mut Command, req: &ExecutionRequest
         "STEADLOOP_DELEGATION_DEPTH",
         (req.delegation_depth + 1).to_string(),
     );
-    if !req.billing_policy.allow_api_fallback {
-        // Strictly enforce subscription-only billing by stripping pay-per-token API keys.
+    remove_paid_api_keys(cmd, &req.billing_policy);
+}
+
+/// Strictly enforces subscription-only billing by stripping pay-per-token API keys.
+fn remove_paid_api_keys(cmd: &mut Command, billing: &BillingPolicy) {
+    if !billing.allow_api_fallback {
         cmd.env_remove("ANTHROPIC_API_KEY");
         cmd.env_remove("OPENAI_API_KEY");
         cmd.env_remove("GEMINI_API_KEY");

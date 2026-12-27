@@ -15,9 +15,9 @@ stateDiagram-v2
     PENDING --> ASSIGNED : "Provider selected"
     PLANNING --> ASSIGNED : "Plan ready"
     ASSIGNED --> RUNNING : "Lease acquired"
-    RUNNING --> CHECKPOINTING : "Limit / Error / Preempt"
-    RUNNING --> REVIEW_REQUIRED : "Execution succeeded"
-    RUNNING --> BLOCKED : "Clean exit, but no file changes"
+    RUNNING --> CHECKPOINTING : "Limit / Error / Preempt / Checks failed"
+    RUNNING --> REVIEW_REQUIRED : "Execution succeeded, checks passed or repair tries used up"
+    RUNNING --> BLOCKED : "Setup failed, or clean exit without file changes"
     RUNNING --> CANCELLED : "User cancelled"
     CHECKPOINTING --> HANDOFF : "Checkpoint saved"
     CHECKPOINTING --> BLOCKED : "Fatal or no provider"
@@ -39,7 +39,7 @@ stateDiagram-v2
 | `PENDING` | Queued and waiting for routing. |
 | `PLANNING` | Being decomposed into actionable steps/subtasks. |
 | `ASSIGNED` | Matched to a specific provider/model; awaiting process launch. |
-| `RUNNING` | Actively executing in an isolated Git worktree with an active lease. |
+| `RUNNING` | An agent, or one of the project's own commands, is executing in an isolated Git worktree with an active lease. |
 | `CHECKPOINTING` | Execution stopped mid-flight; inspecting worktree and persisting `HandoffContext`. |
 | `HANDOFF` | Ready to be picked up by another provider from the saved checkpoint. |
 | `REVIEW_REQUIRED` | Worker reported completion; awaiting human/orchestrator review of diff and tests. |
@@ -114,6 +114,16 @@ An agent that hits a limit cannot be asked for a summary, so `progress` is worke
   When a task reaches `REVIEW_REQUIRED`, `last_error` names the criteria that were not reported as met, and the task's details list every criterion with its status.
 - `last_test_results` holds the last run of each distinct test command (at most five) with its outcome, its totals if the runner's output was recognized (a run without any tests is `unknown`, not `passed`), and `edited_since` if an agent edited files with an edit tool afterwards. Edits made through shell commands are not detected.
 - `last_message` is the end of the last working agent's reply.
+
+- `last_check` is the last run of the project's check command by Steadloop itself, with the end of its output. `last_setup` is the same for the setup command.
+
+### Project Checks
+A project can have a `setup_command` and a `check_command`. Both run while the task is `RUNNING`, so it can still be cancelled, paused or handed off. They are recorded as `check_started` and `check_finished` events.
+
+1. **Setup** runs before the agent if the worktree is new, or if the current setup command has not passed there yet. If it fails, the task is `BLOCKED` with `setup_failed`.
+2. **Check** runs when an agent ends successfully and the task has changes. If it passes, the task goes to `REVIEW_REQUIRED`.
+3. If it fails or times out, Steadloop saves a checkpoint and starts another attempt, with the same agent if that is available. This does not count as a handoff. There are at most `max_check_repairs` (2) of these since the user's last message.
+4. The task goes to `REVIEW_REQUIRED` with the failure in `last_error` when the tries are used up, when an agent that saw the failure changed no files, or when the command could not be started (exit status 126 or 127).
 
 ### Mid-Task Failover Walkthrough (Claude -> Antigravity)
 1. **Execution**: Claude Code is running Task T1 in worktree `.steadloop/worktrees/T1` on branch `steadloop/T1`. It has edited 3 files but hasn't finished tests.

@@ -26,6 +26,7 @@ export interface RepoNodeData extends Record<string, unknown> {
   onOpenEditor: (path: string) => void;
   onRunProjectCommand: (projectId: string) => void;
   onSetProjectRunCommand: (projectId: string, command: string | null) => void;
+  onSetProjectChecks: (projectId: string, setup: string, check: string) => void;
 }
 
 export interface TaskNodeData extends Record<string, unknown> {
@@ -130,6 +131,7 @@ export interface ComputeLayoutArgs {
     onOpenEditor: (path: string) => void;
     onRunProjectCommand: (projectId: string) => void;
     onSetProjectRunCommand: (projectId: string, command: string | null) => void;
+    onSetProjectChecks: (projectId: string, setup: string, check: string) => void;
     onSelectTask: (
       taskId: string,
       tab?: "output" | "diff" | "checkpoints" | "prompt",
@@ -197,7 +199,7 @@ export function computeCanvasLayout(args: ComputeLayoutArgs): {
   const cardH = density === "compact" ? 124 : 174;
   const taskGapY = density === "compact" ? 18 : 22;
   const repoGapY = 64;
-  const repoHeight = 160;
+  const repoHeight = 210;
   const taskX = 410;
 
   const nodes: Node[] = [];
@@ -290,6 +292,7 @@ export function computeCanvasLayout(args: ComputeLayoutArgs): {
         onOpenEditor: handlers.onOpenEditor,
         onRunProjectCommand: handlers.onRunProjectCommand,
         onSetProjectRunCommand: handlers.onSetProjectRunCommand,
+        onSetProjectChecks: handlers.onSetProjectChecks,
       } satisfies RepoNodeData,
     });
 
