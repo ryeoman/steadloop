@@ -17,6 +17,7 @@ stateDiagram-v2
     ASSIGNED --> RUNNING : "Lease acquired"
     RUNNING --> CHECKPOINTING : "Limit / Error / Preempt"
     RUNNING --> REVIEW_REQUIRED : "Execution succeeded"
+    RUNNING --> BLOCKED : "Clean exit, but no file changes"
     RUNNING --> CANCELLED : "User cancelled"
     CHECKPOINTING --> HANDOFF : "Checkpoint saved"
     CHECKPOINTING --> BLOCKED : "Fatal or no provider"

@@ -1658,6 +1658,10 @@ impl RuntimeEngine {
                 }
             }
 
+            let fingerprint_before = self
+                .worktrees
+                .content_fingerprint(&wt_info.worktree_path)
+                .ok();
             let exec_res = provider.execute(req, cancel_rx).await;
             let preemption = self
                 .active_runs
@@ -1705,6 +1709,26 @@ impl RuntimeEngine {
             } else {
                 result.error_message.clone()
             };
+
+            // A clean exit does not prove that the agent did anything: the CLIs also exit 0 when
+            // their edits were denied.
+            let no_change_note = if effective_status == ExecutionStatus::Succeeded
+                && task.role.expects_file_changes()
+                && fingerprint_before.is_some()
+                && fingerprint_before
+                    == self
+                        .worktrees
+                        .content_fingerprint(&wt_info.worktree_path)
+                        .ok()
+            {
+                Some(format!(
+                    "{} finished without changing any files",
+                    decision.provider
+                ))
+            } else {
+                None
+            };
+            let effective_error_msg = effective_error_msg.or_else(|| no_change_note.clone());
 
             self.storage.save_execution(&ExecutionRecord {
                 id: exec_id.clone(),
@@ -1941,6 +1965,40 @@ impl RuntimeEngine {
             }
 
             if result.status == ExecutionStatus::Succeeded {
+                if let Some(note) = no_change_note {
+                    // Earlier attempts may have left work that still needs a review.
+                    // If that can't be determined, let a person decide in review.
+                    if self
+                        .worktrees
+                        .has_task_changes(
+                            &task.repo_path,
+                            &wt_info.worktree_path,
+                            task.base_branch.as_deref(),
+                        )
+                        .unwrap_or(true)
+                    {
+                        let msg = format!("{note}. The diff is from earlier attempts.");
+                        self.append_task_log(task_id, &format!("{msg} Entering ReviewRequired."));
+                        return self.transition_and_publish(
+                            task_id,
+                            TaskState::ReviewRequired,
+                            Some(&decision.provider),
+                            Some(&result.model),
+                            Some(&msg),
+                            false,
+                            false,
+                        );
+                    }
+                    let msg = format!(
+                        "{note}. Check its output, then resume the task or send a follow-up."
+                    );
+                    self.append_task_log(task_id, &msg);
+                    return self.block_task_with_reason(
+                        task_id,
+                        BlockedReason::NoChanges,
+                        Some(&msg),
+                    );
+                }
                 self.append_task_log(
                     task_id,
                     &format!(

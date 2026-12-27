@@ -42,7 +42,8 @@ export type BlockedReason =
   | "dependency_failed"
   | "max_handoffs_reached"
   | "missing_worktree"
-  | "manual_pause";
+  | "manual_pause"
+  | "no_changes";
 
 export type ProviderState =
   | "AVAILABLE"

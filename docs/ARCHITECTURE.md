@@ -89,7 +89,7 @@ Every provider returns the same structured result regardless of underlying CLI o
 Steadloop uses only officially supported CLI flags and subcommands—never browser automation, cookie extraction, or private APIs. The following behaviors were verified against the local CLIs on macOS:
 
 ### Claude Code (`claude 2.1.308`)
-- **Non-interactive execution**: `claude -p "<prompt>"` (or `--print`), with `--model`, `--allowed-tools`, `--add-dir`, `--append-system-prompt`, and `--mcp-config`.
+- **Non-interactive execution**: `claude -p "<prompt>"` (or `--print`), with `--permission-mode`, `--model`, `--allowed-tools`, `--add-dir`, `--append-system-prompt`, and `--mcp-config`.
 - **Failure detection**: Supports the `StopFailure` hook exposing `rate_limit`, `authentication_failed`, and `billing_error`.
 - **Critical subscription pitfall**: **Never pass `--bare` in subscription mode.** Per `claude --help`, `--bare` skips OAuth and keychain reads and strictly requires `ANTHROPIC_API_KEY` or `apiKeyHelper`, which would violate subscription-only execution.
 
@@ -176,5 +176,13 @@ The v0.1 MCP surface exposes provider-agnostic task orchestration tools:
 - **Workspace isolation**: Each task runs in a dedicated Git worktree and branch (`steadloop/<task-id>`). Dirty source repositories are detected before branching, and unreviewed changes are never auto-merged.
 - **Local IPC security**: `steadloop-api` binds only to a user-owned Unix domain socket or loopback address with a locally generated auth token.
 - **Credential hygiene**: Secrets are never stored in SQLite or written to logs; sensitive tokens are redacted in execution logs and diagnostics.
-- **Permission boundaries**: Dangerous auto-approval flags (`--dangerously-skip-permissions`) are never enabled by default.
+- **Permission boundaries**: Dangerous auto-approval flags (`--dangerously-skip-permissions`) are never enabled by default. Each adapter passes the narrowest documented permission that lets an unattended run edit files in its worktree:
+
+  | CLI | Flag | What it allows |
+  | :--- | :--- | :--- |
+  | Claude Code | `--permission-mode acceptEdits` | File edits and basic file commands (`mkdir`, `mv`, `cp`, ...) in the working directory. Other shell commands that need approval are denied. |
+  | Codex | `--sandbox workspace-write` | Edits and sandboxed commands that write only to the working directory and temp directories. |
+  | Antigravity | `--mode accept-edits` | File edits in the workspace. A denied shell command ends the run, so the adapter tells the agent to use only its file tools. |
+
+  Rules in the user's own CLI settings still apply, so allowing a test command there lets Claude Code run it.
 - **Recursion protection**: When Steadloop spawns a provider CLI to execute a task, it passes an empty/restricted MCP config and increments `STEADLOOP_DELEGATION_DEPTH` (rejecting nested delegation beyond the configured limit) so a worker agent cannot recursively invoke Steadloop.
