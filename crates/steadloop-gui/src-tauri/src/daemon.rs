@@ -190,7 +190,8 @@ pub async fn ensure_daemon_running(client: &ApiClient) -> EnsureDaemonResult {
         };
     }
 
-    for _ in 0..16 {
+    // The daemon may first spend up to 5 seconds asking the user's shell for its PATH.
+    for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if client.health().await {
             let msg = if restarted_for_upgrade {

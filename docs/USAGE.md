@@ -59,6 +59,10 @@ steadloop daemon start
 
 This starts `steadloopd` on `127.0.0.1:47821` with a local bearer token at `~/.steadloop/auth.token` and a SQLite database at `~/.steadloop/steadloop.db`.
 
+#### Finding the agent CLIs
+
+The daemon looks for `claude`, `agy` and `codex` on its `PATH`. The desktop app and login services start it without the folders that your shell adds, so the daemon then asks your login shell (`$SHELL`) for its `PATH` and also searches common install folders such as `~/.local/bin` and `/opt/homebrew/bin`. If a provider still shows `CLI not found in PATH`, start the daemon from a terminal where the CLI works.
+
 ### 4. Connect Your AI Apps (MCP)
 
 Register Steadloop as an MCP server across all detected AI coding apps with one command:
