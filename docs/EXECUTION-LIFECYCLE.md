@@ -94,10 +94,17 @@ A checkpoint is a structured snapshot stored in SQLite (`checkpoints` table) alo
 - `worktree_path`, `branch_name`, `base_commit_sha`
 - `git_status` (modified, staged, untracked files)
 - `git_diff_summary` (`git diff --stat` + bounded patch excerpt)
-- `completed_summary` (what the previous agent accomplished)
-- `remaining_work` (what still needs to be done against acceptance criteria)
-- `last_test_results` (if any tests ran)
+- `completed_summary` (why the run stopped, and the steps that agents reported as done)
+- `remaining_work` (the next step, and the acceptance criteria not reported as met)
+- `progress` (see below)
 - `failure_kind` and sanitized error summary
+
+### Progress
+An agent that hits a limit cannot be asked for a summary, so `progress` is worked out from the task's recorded events across all attempts:
+
+- `completed_steps` and `criteria` come from notes that the prompt asks every agent to write as it works: `STEADLOOP DONE: <step>`, `STEADLOOP CRITERION <number> MET: <how checked>` and `STEADLOOP CRITERION <number> NOT MET: <what is missing>`. They are the agent's claims, and the next agent is told so. A follow-up from the user resets the criteria to `unreported`.
+- `last_test_results` holds the last run of each distinct test command (at most five) with its outcome, its totals if the runner's output was recognized, and `edited_since` if an agent edited files with an edit tool afterwards. Edits made through shell commands are not detected.
+- `last_message` is the end of the last working agent's reply.
 
 ### Mid-Task Failover Walkthrough (Claude -> Antigravity)
 1. **Execution**: Claude Code is running Task T1 in worktree `.steadloop/worktrees/T1` on branch `steadloop/T1`. It has edited 3 files but hasn't finished tests.
@@ -109,7 +116,7 @@ A checkpoint is a structured snapshot stored in SQLite (`checkpoints` table) alo
 4. **Routing (`CHECKPOINTING -> HANDOFF -> ASSIGNED`)**:
    - `steadloop-router` selects `antigravity` (`AVAILABLE`) and resolves an appropriate model for the task's role and complexity.
 5. **Continuation (`ASSIGNED -> RUNNING`)**:
-   - Steadloop constructs a continuation prompt containing: the original task & acceptance criteria, the checkpoint summary, the list of already-modified files, and explicit instructions: *"Inspect the current Git diff in this worktree first. Do not redo completed work or discard existing changes. Continue only the remaining unfinished work and run verification."*
+   - Steadloop constructs a continuation prompt containing: the original task & acceptance criteria, the checkpoint's progress, the list of already-modified files, and explicit instructions: *"Inspect the current Git diff in this worktree first. Do not redo completed work or discard existing changes. Continue only the remaining unfinished work and run verification."*
    - `agy -p` executes inside the exact same worktree.
 6. **Completion (`RUNNING -> REVIEW_REQUIRED`)**:
    - Antigravity finishes the remaining implementation and tests, returning a normalized `AgentResult` for human/orchestrator review.

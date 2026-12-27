@@ -125,6 +125,7 @@ impl Storage {
                 remaining_work TEXT NOT NULL,
                 failure_kind TEXT,
                 error_summary TEXT,
+                progress_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL
             );
 
@@ -180,6 +181,12 @@ impl Storage {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         Self::ensure_column(&conn, "projects", "run_command", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "checkpoints",
+            "progress_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )?;
         Ok(())
     }
 
@@ -955,8 +962,8 @@ impl Storage {
                 id, task_id, attempt_number, previous_provider, previous_model,
                 worktree_path, branch_name, base_commit_sha, git_status, changed_files,
                 diff_stat, diff_excerpt, completed_summary, remaining_work,
-                failure_kind, error_summary, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                failure_kind, error_summary, progress_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 cp.id.as_str(),
                 cp.task_id.as_str(),
@@ -976,6 +983,7 @@ impl Storage {
                 cp.remaining_work,
                 cp.failure_kind.map(|f| serde_json::to_string(&f).unwrap()),
                 cp.error_summary,
+                serde_json::to_string(&cp.progress).unwrap(),
                 cp.created_at.to_rfc3339(),
             ],
         )
@@ -1346,6 +1354,7 @@ impl Storage {
         let wt_s: String = row.get("worktree_path")?;
         let cf_s: String = row.get("changed_files")?;
         let fk_s: Option<String> = row.get("failure_kind")?;
+        let progress_s: String = row.get("progress_json")?;
         let created_s: String = row.get("created_at")?;
 
         Ok(Checkpoint {
@@ -1365,6 +1374,7 @@ impl Storage {
             remaining_work: row.get("remaining_work")?,
             failure_kind: fk_s.and_then(|s| serde_json::from_str(&s).ok()),
             error_summary: row.get("error_summary")?,
+            progress: serde_json::from_str(&progress_s).unwrap_or_default(),
             created_at: parse_dt(&created_s),
         })
     }
@@ -1466,10 +1476,28 @@ mod tests {
             remaining_work: "Finish tests".into(),
             failure_kind: Some(FailureKind::RateLimit),
             error_summary: Some("429".into()),
+            progress: steadloop_core::CheckpointProgress {
+                completed_steps: vec!["added login".into()],
+                last_test_results: vec![steadloop_core::TestRun {
+                    command: "cargo test".into(),
+                    outcome: steadloop_core::TestOutcome::Failed,
+                    counts: Some(steadloop_core::TestSummary {
+                        passed: 1,
+                        failed: 1,
+                        summary: "1 passed, 1 failed".into(),
+                    }),
+                    summary: "1 passed, 1 failed".into(),
+                    provider: ProviderId::ClaudeCode,
+                    attempt_number: 1,
+                    edited_since: true,
+                }],
+                ..Default::default()
+            },
             created_at: Utc::now(),
         };
         store.save_checkpoint(&cp).unwrap();
         let loaded = store.latest_checkpoint(&t.id).unwrap().unwrap();
+        assert_eq!(loaded.progress, cp.progress);
         assert_eq!(loaded.id, cp.id);
         assert_eq!(loaded.changed_files, vec![PathBuf::from("src/lib.rs")]);
 
@@ -1885,6 +1913,25 @@ mod tests {
                     last_error TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE checkpoints (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    attempt_number INTEGER NOT NULL,
+                    previous_provider TEXT,
+                    previous_model TEXT,
+                    worktree_path TEXT NOT NULL,
+                    branch_name TEXT NOT NULL,
+                    base_commit_sha TEXT NOT NULL,
+                    git_status TEXT NOT NULL,
+                    changed_files TEXT NOT NULL,
+                    diff_stat TEXT NOT NULL,
+                    diff_excerpt TEXT NOT NULL,
+                    completed_summary TEXT NOT NULL,
+                    remaining_work TEXT NOT NULL,
+                    failure_kind TEXT,
+                    error_summary TEXT,
+                    created_at TEXT NOT NULL
                 );",
             )
             .unwrap();
@@ -1903,11 +1950,20 @@ mod tests {
                 ],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO checkpoints VALUES ('cp-1', 'legacy-1', 1, NULL, NULL, '/tmp', 'b', 'sha', '', '[]', '', '', 'old summary', 'old remaining', NULL, NULL, ?1)",
+                params![now],
+            )
+            .unwrap();
         }
         let migrated = Storage::open(&db_path).unwrap();
         let legacy_task = migrated.get_task(&TaskId::from_string("legacy-1")).unwrap();
         assert_eq!(legacy_task.blocked_reason, None);
         assert_eq!(legacy_task.cooldown_retry_count, 0);
+        let legacy_cp = migrated.latest_checkpoint(&legacy_task.id).unwrap();
+        let legacy_cp = legacy_cp.unwrap();
+        assert_eq!(legacy_cp.completed_summary, "old summary");
+        assert_eq!(legacy_cp.progress, Default::default());
         assert!(
             migrated
                 .list_auto_resumable_blocked_tasks()
