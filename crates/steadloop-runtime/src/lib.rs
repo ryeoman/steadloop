@@ -1728,7 +1728,13 @@ impl RuntimeEngine {
             } else {
                 None
             };
-            let effective_error_msg = effective_error_msg.or_else(|| no_change_note.clone());
+            // On a successful run, `error_message` is the adapter's warning that the agent stopped
+            // early. Keep it next to the no-change note so a person sees both.
+            let no_change_note = match (no_change_note, &result.error_message) {
+                (Some(note), Some(warning)) => Some(format!("{warning}. {note}")),
+                (note, _) => note,
+            };
+            let effective_error_msg = no_change_note.clone().or(effective_error_msg);
 
             self.storage.save_execution(&ExecutionRecord {
                 id: exec_id.clone(),
@@ -1999,19 +2005,26 @@ impl RuntimeEngine {
                         Some(&msg),
                     );
                 }
+                let warning = result
+                    .error_message
+                    .as_ref()
+                    .map(|w| format!("{w}. The work may be incomplete."));
                 self.append_task_log(
                     task_id,
-                    &format!(
-                        "Attempt succeeded ({}). Entering ReviewRequired.",
-                        result.model
-                    ),
+                    &match &warning {
+                        Some(w) => format!("{w} Entering ReviewRequired."),
+                        None => format!(
+                            "Attempt succeeded ({}). Entering ReviewRequired.",
+                            result.model
+                        ),
+                    },
                 );
                 return self.transition_and_publish(
                     task_id,
                     TaskState::ReviewRequired,
                     Some(&decision.provider),
                     Some(&result.model),
-                    None,
+                    warning.as_deref(),
                     false,
                     false,
                 );
