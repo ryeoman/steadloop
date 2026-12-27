@@ -965,7 +965,8 @@ mod tests {
     }
 
     // The lines below follow the format of a real agy 1.6.4 run.
-    const AGY_INIT: &str = r#"{"event":"init","conversation_id":"c-1","init":{"cwd":"/w","tools":["run_command"]}}"#;
+    const AGY_INIT: &str =
+        r#"{"event":"init","conversation_id":"c-1","init":{"cwd":"/w","tools":["run_command"]}}"#;
 
     #[test]
     fn agy_envelope_yields_reply_and_tool_events() {
@@ -982,7 +983,11 @@ mod tests {
         let evs = p.parse_line(r#"{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.5,"tool_info":{"name":"run_command","output":"a.txt"}}}"#);
         assert!(matches!(
             evs.as_slice(),
-            [AgentEventKind::ToolCallFinished { ok: true, duration_ms: Some(500), .. }]
+            [AgentEventKind::ToolCallFinished {
+                ok: true,
+                duration_ms: Some(500),
+                ..
+            }]
         ));
         for (state, text) in [("ACTIVE", "All "), ("ACTIVE", "done"), ("DONE", "\\n")] {
             let line = format!(
@@ -997,7 +1002,10 @@ mod tests {
         let evs = p.parse_line(r#"{"event":"result","result":{"status":"SUCCESS","response":"All done","usage":{"input_tokens":5,"output_tokens":2},"denied_actions":[{"action":"command"}]}}"#);
         assert!(matches!(
             evs.as_slice(),
-            [AgentEventKind::UsageUpdated { input_tokens: Some(5), .. }]
+            [AgentEventKind::UsageUpdated {
+                input_tokens: Some(5),
+                ..
+            }]
         ));
         assert_eq!(p.final_text, "All done");
         assert!(p.cut_short_by.is_empty(), "the agent finished its reply");

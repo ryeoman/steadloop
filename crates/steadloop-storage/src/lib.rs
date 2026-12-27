@@ -238,9 +238,7 @@ impl Storage {
                     .optional()
                     .map_err(|e| SteadloopError::Storage(e.to_string()))?;
                 if exists.is_none() {
-                    return Err(SteadloopError::NotFound(format!(
-                        "dependency task {dep}"
-                    )));
+                    return Err(SteadloopError::NotFound(format!("dependency task {dep}")));
                 }
                 deduped_deps.push(dep.clone());
             }
@@ -1619,7 +1617,9 @@ mod tests {
         assert_eq!(running.provider_lineage, vec![ProviderId::ClaudeCode]);
 
         // Archiving non-terminal task fails with Conflict
-        let archive_err = store.set_task_archived(&t.id, Some(Utc::now())).unwrap_err();
+        let archive_err = store
+            .set_task_archived(&t.id, Some(Utc::now()))
+            .unwrap_err();
         assert!(matches!(archive_err, SteadloopError::Conflict(_)));
 
         // Handoff to Antigravity appends to provider_lineage

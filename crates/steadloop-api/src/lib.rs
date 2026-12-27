@@ -170,9 +170,15 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/pause", post(handle_pause_task))
         .route("/tasks/{id}/handoff", post(handle_handoff_task))
         .route("/tasks/{id}/approve", post(handle_approve_task))
-        .route("/tasks/{id}/integration-check", get(handle_integration_check))
+        .route(
+            "/tasks/{id}/integration-check",
+            get(handle_integration_check),
+        )
         .route("/tasks/{id}/integrate", post(handle_integrate_task))
-        .route("/tasks/{id}/worktree/cleanup", post(handle_cleanup_worktree))
+        .route(
+            "/tasks/{id}/worktree/cleanup",
+            post(handle_cleanup_worktree),
+        )
         .route("/tasks/{id}/request-changes", post(handle_request_changes))
         .route("/tasks/{id}/follow-up", post(handle_follow_up_task))
         .route("/tasks/{id}/archive", post(handle_archive_task))
@@ -1416,7 +1422,10 @@ mod tests {
             .publish(steadloop_core::StreamPayload::AgentEvent(agent_ev.clone()));
 
         let resp = reqwest::Client::new()
-            .get(format!("http://{addr}/events/stream?after_id={}:0", snap.epoch))
+            .get(format!(
+                "http://{addr}/events/stream?after_id={}:0",
+                snap.epoch
+            ))
             .bearer_auth("test-token")
             .send()
             .await
@@ -1612,7 +1621,15 @@ mod tests {
 
         engine
             .storage
-            .transition_task(&task.id, TaskState::Assigned, None, None, None, false, false)
+            .transition_task(
+                &task.id,
+                TaskState::Assigned,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
             .unwrap();
         engine
             .storage

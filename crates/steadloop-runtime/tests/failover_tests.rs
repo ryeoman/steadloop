@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use steadloop_core::{
-    AgentEventKind, AgentRole, BlockedReason, EffortLevel, ExecutionStatus, FailureKind, ProviderId,
-    ProviderState, RoutingPolicy, SteadloopConfig, SteadloopError, TaskComplexity, TaskSpec,
-    TaskState,
+    AgentEventKind, AgentRole, BlockedReason, EffortLevel, ExecutionStatus, FailureKind,
+    ProviderId, ProviderState, RoutingPolicy, SteadloopConfig, SteadloopError, TaskComplexity,
+    TaskSpec, TaskState,
 };
 use steadloop_providers::{AgentProvider, MockBehavior, MockProvider};
 use steadloop_runtime::RuntimeEngine;

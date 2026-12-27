@@ -76,7 +76,12 @@ async fn add_project(
 
 #[tauri::command]
 async fn remove_project(state: State<'_, GuiState>, id: String) -> Result<bool, String> {
-    let val = state.client().await.remove_project(&id).await.map_err(err_str)?;
+    let val = state
+        .client()
+        .await
+        .remove_project(&id)
+        .await
+        .map_err(err_str)?;
     Ok(val.get("removed").and_then(|v| v.as_bool()).unwrap_or(true))
 }
 
@@ -159,12 +164,22 @@ async fn get_task_events(
 async fn list_active_sessions(
     state: State<'_, GuiState>,
 ) -> Result<HashMap<String, LiveSessionSnapshot>, String> {
-    state.client().await.active_sessions().await.map_err(err_str)
+    state
+        .client()
+        .await
+        .active_sessions()
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
 async fn submit_task(state: State<'_, GuiState>, spec: TaskSpec) -> Result<TaskRecord, String> {
-    state.client().await.submit_task(&spec).await.map_err(err_str)
+    state
+        .client()
+        .await
+        .submit_task(&spec)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -199,7 +214,12 @@ async fn handoff_task(
 
 #[tauri::command]
 async fn approve_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client().await.approve_task(&id).await.map_err(err_str)
+    state
+        .client()
+        .await
+        .approve_task(&id)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -241,12 +261,22 @@ async fn cleanup_task_worktree(
 
 #[tauri::command]
 async fn archive_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client().await.archive_task(&id).await.map_err(err_str)
+    state
+        .client()
+        .await
+        .archive_task(&id)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
 async fn unarchive_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
-    state.client().await.unarchive_task(&id).await.map_err(err_str)
+    state
+        .client()
+        .await
+        .unarchive_task(&id)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -289,10 +319,7 @@ async fn set_project_run_command(
 }
 
 #[tauri::command]
-async fn run_project_command(
-    state: State<'_, GuiState>,
-    project_id: String,
-) -> Result<(), String> {
+async fn run_project_command(state: State<'_, GuiState>, project_id: String) -> Result<(), String> {
     let client = state.client().await;
     let projects = client.list_projects().await.map_err(err_str)?;
     let proj = projects
@@ -475,10 +502,8 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(GuiState { client })
         .setup(move |app| {
-            let handle = StreamSupervisorHandle::spawn_singleton(
-                app.handle().clone(),
-                client_for_setup,
-            );
+            let handle =
+                StreamSupervisorHandle::spawn_singleton(app.handle().clone(), client_for_setup);
             app.manage(handle);
             Ok(())
         })

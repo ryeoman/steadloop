@@ -232,7 +232,10 @@ impl Supervisor {
                     .map(|ep| format!("{ep}:{}", guard.last_event_seq))
             };
 
-            match self.subscribe_with_401_retry(last_event_id.as_deref()).await {
+            match self
+                .subscribe_with_401_retry(last_event_id.as_deref())
+                .await
+            {
                 Ok(mut stream) => {
                     match self.await_hello(&mut stream).await {
                         HandshakeOutcome::Hello {
@@ -282,7 +285,8 @@ impl Supervisor {
                             }
                         }
                         HandshakeOutcome::Unsupported => {
-                            self.enter_polling_fallback("stream_unsupported", None).await;
+                            self.enter_polling_fallback("stream_unsupported", None)
+                                .await;
                         }
                         HandshakeOutcome::Failed(err) => {
                             if self.record_failure_and_sleep(&err).await {
@@ -498,7 +502,8 @@ impl Supervisor {
         let mut flush_deadline: Option<tokio::time::Instant> = None;
         let mut healthy_reset_done = false;
 
-        let healthy_sleep = tokio::time::sleep_until((connected_at + self.config.healthy_reset_after).into());
+        let healthy_sleep =
+            tokio::time::sleep_until((connected_at + self.config.healthy_reset_after).into());
         tokio::pin!(healthy_sleep);
 
         let mut idle_deadline = tokio::time::Instant::now() + self.config.read_idle_timeout;
@@ -700,7 +705,10 @@ enum LoopControl {
 }
 
 enum HandshakeOutcome {
-    Hello { epoch: String, requires_resync: bool },
+    Hello {
+        epoch: String,
+        requires_resync: bool,
+    },
     Unsupported,
     Failed(String),
     Shutdown,
@@ -868,7 +876,9 @@ mod tests {
                                 },
                             };
                             let json = serde_json::to_string(&ev).expect("serialize");
-                            body.push_str(&format!("id: ep-1:{seq}\nevent: agent_event\ndata: {json}\n\n"));
+                            body.push_str(&format!(
+                                "id: ep-1:{seq}\nevent: agent_event\ndata: {json}\n\n"
+                            ));
                         }
                         let _ = sock.write_all(body.as_bytes()).await;
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -909,8 +919,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let batch_len = loop {
             let events = sink.events.lock().expect("lock");
-            if let Some((_, payload)) = events.iter().find(|(name, _)| name == EVENT_AGENT_EVENTS)
-            {
+            if let Some((_, payload)) = events.iter().find(|(name, _)| name == EVENT_AGENT_EVENTS) {
                 break payload.as_array().map(|a| a.len()).unwrap_or(0);
             }
             drop(events);
@@ -1055,7 +1064,9 @@ mod tests {
                         let _ = sock.write_all(resp.as_bytes()).await;
                     } else {
                         let _ = sock
-                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                            )
                             .await;
                     }
                 });
@@ -1140,7 +1151,9 @@ mod tests {
                                 },
                             };
                             let json = serde_json::to_string(&ev).expect("serialize");
-                            body.push_str(&format!("id: ep-1:{seq}\nevent: agent_event\ndata: {json}\n\n"));
+                            body.push_str(&format!(
+                                "id: ep-1:{seq}\nevent: agent_event\ndata: {json}\n\n"
+                            ));
                         }
                         let _ = sock.write_all(body.as_bytes()).await;
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1181,8 +1194,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let seqs: Vec<u64> = loop {
             let events = sink.events.lock().expect("lock");
-            if let Some((_, payload)) = events.iter().find(|(name, _)| name == EVENT_AGENT_EVENTS)
-            {
+            if let Some((_, payload)) = events.iter().find(|(name, _)| name == EVENT_AGENT_EVENTS) {
                 let arr = payload.as_array().cloned().unwrap_or_default();
                 break arr
                     .iter()
@@ -1190,7 +1202,10 @@ mod tests {
                     .collect();
             }
             drop(events);
-            assert!(Instant::now() < deadline, "timed out waiting for agent_events");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for agent_events"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
 

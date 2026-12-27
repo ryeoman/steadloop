@@ -398,8 +398,15 @@ impl RuntimeEngine {
                 .commit_publish_lock
                 .lock()
                 .expect("commit_publish_lock poisoned");
-            self.storage
-                .transition_task(id, TaskState::Blocked, None, None, error, false, false)?;
+            self.storage.transition_task(
+                id,
+                TaskState::Blocked,
+                None,
+                None,
+                error,
+                false,
+                false,
+            )?;
             self.storage.set_task_blocked_reason(id, Some(reason))?;
             let updated = self.storage.get_task(id)?;
             self.event_hub
@@ -571,15 +578,8 @@ impl RuntimeEngine {
                 to: TaskState::Completed.to_string(),
             });
         }
-        let updated = self.transition_and_publish(
-            id,
-            TaskState::Completed,
-            None,
-            None,
-            None,
-            false,
-            false,
-        )?;
+        let updated =
+            self.transition_and_publish(id, TaskState::Completed, None, None, None, false, false)?;
         self.append_task_log(id, "Task approved and marked Completed.");
         self.storage
             .append_audit_log("task_approved", Some(id.as_str()), &updated.title)?;
@@ -589,9 +589,10 @@ impl RuntimeEngine {
 
     pub fn integration_check(&self, id: &TaskId) -> Result<IntegrationCheck> {
         let task = self.storage.get_task(id)?;
-        let wt = task.worktree_path.as_ref().ok_or_else(|| {
-            SteadloopError::Worktree(format!("task {} has no worktree_path", id))
-        })?;
+        let wt = task
+            .worktree_path
+            .as_ref()
+            .ok_or_else(|| SteadloopError::Worktree(format!("task {} has no worktree_path", id)))?;
         self.worktrees
             .integration_check(&task.repo_path, wt, task.base_branch.as_deref())
     }
@@ -610,9 +611,10 @@ impl RuntimeEngine {
                 id, task.state
             )));
         }
-        let wt = task.worktree_path.as_ref().ok_or_else(|| {
-            SteadloopError::Worktree(format!("task {} has no worktree_path", id))
-        })?;
+        let wt = task
+            .worktree_path
+            .as_ref()
+            .ok_or_else(|| SteadloopError::Worktree(format!("task {} has no worktree_path", id)))?;
 
         let pre_check_dirty = self
             .worktrees
@@ -707,11 +709,8 @@ impl RuntimeEngine {
         };
         self.publish_conflicts_updated();
 
-        self.storage.append_audit_log(
-            "worktree_cleaned",
-            Some(id.as_str()),
-            &updated.title,
-        )?;
+        self.storage
+            .append_audit_log("worktree_cleaned", Some(id.as_str()), &updated.title)?;
         Ok(res)
     }
 
@@ -809,9 +808,7 @@ impl RuntimeEngine {
             .commit_publish_lock
             .lock()
             .expect("commit_publish_lock poisoned");
-        let proj = self
-            .storage
-            .add_project(name, repo_path, default_branch)?;
+        let proj = self.storage.add_project(name, repo_path, default_branch)?;
         self.event_hub
             .publish(StreamPayload::ProjectUpdated(proj.clone()));
         Ok(proj)
@@ -898,12 +895,12 @@ impl RuntimeEngine {
                         continue;
                     }
                     for (self_id, other_id) in [(id_a, id_b), (id_b, id_a)] {
-                        let info = out.entry(self_id.clone()).or_insert_with(|| {
-                            TaskConflictInfo {
+                        let info = out
+                            .entry(self_id.clone())
+                            .or_insert_with(|| TaskConflictInfo {
                                 conflicting_task_ids: Vec::new(),
                                 overlapping_files: Vec::new(),
-                            }
-                        });
+                            });
                         if !info.conflicting_task_ids.contains(other_id) {
                             info.conflicting_task_ids.push(other_id.clone());
                         }
@@ -1100,7 +1097,10 @@ impl RuntimeEngine {
                 let tid = dep.id.clone();
                 tokio::spawn(async move {
                     if let Err(e) = engine.run_task_to_settlement(&tid).await {
-                        engine.append_task_log(&tid, &format!("dependent task execution failed: {e}"));
+                        engine.append_task_log(
+                            &tid,
+                            &format!("dependent task execution failed: {e}"),
+                        );
                     }
                 });
             }
@@ -1216,10 +1216,7 @@ impl RuntimeEngine {
             if task.state.is_terminal() || task.state == TaskState::ReviewRequired {
                 return Ok(task);
             }
-            if self
-                .shutting_down
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
+            if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
                 if matches!(task.state, TaskState::Assigned | TaskState::Running) {
                     self.transition_and_publish(
                         task_id,
@@ -1471,9 +1468,7 @@ impl RuntimeEngine {
 
             // Guard against shutdown, cancel, pause, or handoff arriving between Running transition and provider.execute().
             let current_task = self.storage.get_task(task_id)?;
-            let shutting_down = self
-                .shutting_down
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let shutting_down = self.shutting_down.load(std::sync::atomic::Ordering::SeqCst);
             if shutting_down || current_task.state != TaskState::Running {
                 let preemption = self
                     .active_runs
@@ -1485,28 +1480,27 @@ impl RuntimeEngine {
                 drop(req);
                 let _ = consumer_handle.await;
 
-                let (exec_status, exec_err) = if matches!(
-                    preemption,
-                    Some(PreemptionIntent::ShutdownHandoff)
-                ) || shutting_down
-                {
-                    (
-                        ExecutionStatus::Failed,
-                        Some("daemon shutting down".to_string()),
-                    )
-                } else if matches!(preemption, Some(PreemptionIntent::Cancel))
-                    || current_task.state == TaskState::Cancelled
-                {
-                    (
-                        ExecutionStatus::Cancelled,
-                        Some("execution cancelled".to_string()),
-                    )
-                } else {
-                    (
-                        ExecutionStatus::Cancelled,
-                        Some("preempted before execution".to_string()),
-                    )
-                };
+                let (exec_status, exec_err) =
+                    if matches!(preemption, Some(PreemptionIntent::ShutdownHandoff))
+                        || shutting_down
+                    {
+                        (
+                            ExecutionStatus::Failed,
+                            Some("daemon shutting down".to_string()),
+                        )
+                    } else if matches!(preemption, Some(PreemptionIntent::Cancel))
+                        || current_task.state == TaskState::Cancelled
+                    {
+                        (
+                            ExecutionStatus::Cancelled,
+                            Some("execution cancelled".to_string()),
+                        )
+                    } else {
+                        (
+                            ExecutionStatus::Cancelled,
+                            Some("preempted before execution".to_string()),
+                        )
+                    };
 
                 let _ = self.storage.save_execution(&ExecutionRecord {
                     id: exec_id.clone(),
@@ -1558,9 +1552,7 @@ impl RuntimeEngine {
                     }
                     return Ok(current_task);
                 }
-                if shutting_down
-                    || matches!(preemption, Some(PreemptionIntent::ShutdownHandoff))
-                {
+                if shutting_down || matches!(preemption, Some(PreemptionIntent::ShutdownHandoff)) {
                     if current_task.state == TaskState::Running {
                         self.transition_and_publish(
                             task_id,
@@ -1605,8 +1597,8 @@ impl RuntimeEngine {
                     Some(PreemptionIntent::HandoffTo { target, reason })
                         if current_task.state == TaskState::Running =>
                     {
-                        let reason_msg = reason
-                            .unwrap_or_else(|| "manual handoff requested".to_string());
+                        let reason_msg =
+                            reason.unwrap_or_else(|| "manual handoff requested".to_string());
                         self.transition_and_publish(
                             task_id,
                             TaskState::Checkpointing,
@@ -1685,8 +1677,7 @@ impl RuntimeEngine {
             let is_cancelled = matches!(preemption, Some(PreemptionIntent::Cancel))
                 || current_task_state == TaskState::Cancelled
                 || (result.status == ExecutionStatus::Cancelled && preemption.is_none());
-            let is_shutdown_handoff =
-                matches!(preemption, Some(PreemptionIntent::ShutdownHandoff));
+            let is_shutdown_handoff = matches!(preemption, Some(PreemptionIntent::ShutdownHandoff));
 
             let effective_status = if is_cancelled {
                 ExecutionStatus::Cancelled
@@ -1808,8 +1799,8 @@ impl RuntimeEngine {
                                 "Paused by user during {} ({}) attempt #{}.",
                                 decision.provider, result.model, task.attempt_count
                             ),
-                            remaining_work:
-                                "Resume from current worktree state when ready.".to_string(),
+                            remaining_work: "Resume from current worktree state when ready."
+                                .to_string(),
                             failure_kind: None,
                             error_summary: Some("paused by user".to_string()),
                             created_at: Utc::now(),
@@ -2765,15 +2756,39 @@ mod tests {
 
         engine
             .storage
-            .transition_task(&upstream.id, TaskState::Assigned, None, None, None, false, false)
+            .transition_task(
+                &upstream.id,
+                TaskState::Assigned,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
             .unwrap();
         engine
             .storage
-            .transition_task(&upstream.id, TaskState::Running, None, None, None, true, false)
+            .transition_task(
+                &upstream.id,
+                TaskState::Running,
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
             .unwrap();
         engine
             .storage
-            .transition_task(&upstream.id, TaskState::Failed, None, None, Some("boom"), false, false)
+            .transition_task(
+                &upstream.id,
+                TaskState::Failed,
+                None,
+                None,
+                Some("boom"),
+                false,
+                false,
+            )
             .unwrap();
 
         let blocked = engine.run_task_to_settlement(&downstream.id).await.unwrap();
@@ -2784,7 +2799,11 @@ mod tests {
     async fn refresh_provider_health_preserves_sticky_auth_and_billing_errors() {
         let engine = test_engine_with_mock_provider(ProviderId::ClaudeCode);
         engine
-            .update_health_on_failure(&ProviderId::ClaudeCode, FailureKind::AuthError, "token expired")
+            .update_health_on_failure(
+                &ProviderId::ClaudeCode,
+                FailureKind::AuthError,
+                "token expired",
+            )
             .unwrap();
         let refreshed = engine.refresh_provider_health().await.unwrap();
         let claude = refreshed
@@ -3077,15 +3096,7 @@ mod tests {
         // Simulate handoff_count == max_handoffs (1)
         engine
             .storage
-            .transition_task(
-                &task.id,
-                TaskState::Handoff,
-                None,
-                None,
-                None,
-                false,
-                true,
-            )
+            .transition_task(&task.id, TaskState::Handoff, None, None, None, false, true)
             .unwrap();
         let at_limit = engine
             .storage
@@ -3211,11 +3222,13 @@ mod tests {
         let settled = engine.run_task_to_settlement(&task.id).await.unwrap();
         assert!(engine.active_runs.lock().unwrap().is_empty());
         assert_ne!(settled.state, TaskState::ReviewRequired);
-        assert!(engine
-            .storage
-            .list_executions(Some(&task.id))
-            .unwrap()
-            .is_empty());
+        assert!(
+            engine
+                .storage
+                .list_executions(Some(&task.id))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -3290,7 +3303,10 @@ mod tests {
             .unwrap()
             .signed_duration_since(Utc::now())
             .num_seconds();
-        assert!(remaining >= 25, "expected >=30s cooldown floor, got {remaining}s");
+        assert!(
+            remaining >= 25,
+            "expected >=30s cooldown floor, got {remaining}s"
+        );
 
         let task = engine
             .submit_task(&TaskSpec {
@@ -3402,7 +3418,15 @@ mod tests {
         // Transition to ReviewRequired
         engine
             .storage
-            .transition_task(&task.id, TaskState::Assigned, None, None, None, false, false)
+            .transition_task(
+                &task.id,
+                TaskState::Assigned,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
             .unwrap();
         engine
             .storage

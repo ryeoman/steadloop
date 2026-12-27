@@ -514,12 +514,7 @@ mod tests {
 
         // Missing from health_records -> Conflict
         assert!(matches!(
-            router.select_provider_with_override(
-                &task,
-                &[claude],
-                &[],
-                Some(&ProviderId::Codex),
-            ),
+            router.select_provider_with_override(&task, &[claude], &[], Some(&ProviderId::Codex),),
             Err(SteadloopError::Conflict(_))
         ));
     }
