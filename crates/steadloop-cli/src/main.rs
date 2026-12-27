@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use steadloop_api::{AddProjectRequest, ApiClient, ApiState, build_router};
 use steadloop_core::{
-    AgentEventKind, AgentRole, EffortLevel, ProviderId, RoutingPolicy, SteadloopConfig,
-    TaskComplexity, TaskSpec, UpdateCheckState,
+    AgentEventKind, AgentRole, EffortLevel, IntegrationStrategy, ProviderId, RoutingPolicy,
+    SteadloopConfig, TaskComplexity, TaskSpec, UpdateCheckState,
 };
 use steadloop_hosts::{
     AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration, GenericMcpIntegration,
@@ -164,6 +164,23 @@ enum TaskAction {
     },
     Cancel {
         id: String,
+    },
+    IntegrationCheck {
+        id: String,
+    },
+    Integrate {
+        id: String,
+        #[arg(long, default_value = "merge-no-ff")]
+        strategy: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        commit_message: Option<String>,
+    },
+    Cleanup {
+        id: String,
+        #[arg(long)]
+        delete_branch: bool,
     },
 }
 
@@ -895,8 +912,65 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
             let task = client.cancel_task(&id).await?;
             print_out(&task, json_out, || println!("Cancelled {}", task.id));
         }
+        TaskAction::IntegrationCheck { id } => {
+            let check = client.integration_check(&id).await?;
+            print_out(&check, json_out, || {
+                println!(
+                    "{} -> {} (ahead {}, behind {}, can_merge={}, can_ff={}, conflicts={})",
+                    check.task_branch,
+                    check.base_branch,
+                    check.ahead_count,
+                    check.behind_count,
+                    check.can_merge,
+                    check.can_ff,
+                    check.has_conflicts
+                );
+                for w in &check.warnings {
+                    println!("  warning: {w}");
+                }
+            });
+        }
+        TaskAction::Integrate {
+            id,
+            strategy,
+            approve,
+            commit_message,
+        } => {
+            let parsed_strategy = parse_integration_strategy(&strategy)?;
+            let res = client
+                .integrate_task(&id, parsed_strategy, approve, commit_message.as_deref())
+                .await?;
+            print_out(&res, json_out, || {
+                println!("{}", res.message);
+                if let Some(ref patch) = res.patch {
+                    println!("{patch}");
+                }
+            });
+        }
+        TaskAction::Cleanup { id, delete_branch } => {
+            let res = client.cleanup_task_worktree(&id, delete_branch).await?;
+            print_out(&res, json_out, || {
+                println!(
+                    "removed_worktree={}, deleted_branch={}, branch={}",
+                    res.removed_worktree,
+                    res.deleted_branch,
+                    res.branch_name.as_deref().unwrap_or("-")
+                );
+            });
+        }
     }
     Ok(())
+}
+
+fn parse_integration_strategy(s: &str) -> Result<IntegrationStrategy> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "merge-ff-only" | "merge_ff_only" => Ok(IntegrationStrategy::MergeFfOnly),
+        "merge-no-ff" | "merge_no_ff" => Ok(IntegrationStrategy::MergeNoFf),
+        "export-patch" | "export_patch" => Ok(IntegrationStrategy::ExportPatch),
+        other => anyhow::bail!(
+            "unknown integration strategy '{other}' (expected merge-ff-only, merge-no-ff, or export-patch)"
+        ),
+    }
 }
 
 async fn handle_project(

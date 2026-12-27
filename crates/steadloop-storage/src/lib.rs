@@ -407,6 +407,26 @@ impl Storage {
         Ok(())
     }
 
+    pub fn clear_task_worktree(&self, id: &TaskId, clear_branch: bool) -> Result<TaskRecord> {
+        {
+            let conn = self.lock()?;
+            let now = Utc::now().to_rfc3339();
+            if clear_branch {
+                conn.execute(
+                    "UPDATE tasks SET worktree_path = NULL, branch_name = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, id.as_str()],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE tasks SET worktree_path = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, id.as_str()],
+                )
+            }
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        }
+        self.get_task(id)
+    }
+
     pub fn append_task_feedback(&self, id: &TaskId, feedback: &str) -> Result<TaskRecord> {
         let trimmed = feedback.trim();
         let mut task = self.get_task(id)?;
