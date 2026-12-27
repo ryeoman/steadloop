@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../api/client";
 import {
   AlertTriangle,
   ArrowDown,
@@ -574,10 +575,27 @@ export function SessionTimeline({
   const sessionProvider = liveSession?.provider ?? lastExec?.provider ?? null;
   const sessionId =
     liveSession?.provider_session_id ?? lastExec?.provider_session_id ?? null;
-  const resumeCmd =
+  const builtInResumeCmd =
     sessionProvider && sessionId
       ? buildResumeCommand(sessionProvider, sessionId)
       : null;
+  const [addedAgentResumeCmd, setAddedAgentResumeCmd] = useState<string | null>(
+    null,
+  );
+  useEffect(() => {
+    let current = true;
+    setAddedAgentResumeCmd(null);
+    if (sessionProvider && sessionId && !builtInResumeCmd) {
+      api
+        .getAddedAgentResumeCommand(sessionProvider, sessionId)
+        .then((cmd) => current && setAddedAgentResumeCmd(cmd))
+        .catch(() => {});
+    }
+    return () => {
+      current = false;
+    };
+  }, [sessionProvider, sessionId, builtInResumeCmd]);
+  const resumeCmd = builtInResumeCmd ?? addedAgentResumeCmd;
 
   const lastHeartbeatAgeMs = liveSession
     ? Math.max(0, nowMs - Date.parse(liveSession.last_event_at))

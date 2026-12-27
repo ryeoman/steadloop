@@ -1,3 +1,5 @@
+pub mod acp;
+mod acp_permissions;
 pub mod failure;
 pub mod project_command;
 pub mod shell_path;
@@ -76,7 +78,7 @@ pub fn check_recursion_guard(req: &ExecutionRequest) -> Result<()> {
 
 pub fn apply_billing_and_recursion_env(cmd: &mut Command, req: &ExecutionRequest) {
     cmd.env(
-        "STEADLOOP_DELEGATION_DEPTH",
+        steadloop_core::DELEGATION_DEPTH_ENV,
         (req.delegation_depth + 1).to_string(),
     );
     remove_paid_api_keys(cmd, &req.billing_policy);

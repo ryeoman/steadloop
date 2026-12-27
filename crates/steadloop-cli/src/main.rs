@@ -1,20 +1,21 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use steadloop_api::{
     AddProjectRequest, ApiClient, ApiState, SetProjectChecksRequest, build_router,
 };
 use steadloop_core::{
-    AgentEventKind, AgentRole, CheckOutcome, CriterionState, EffortLevel, IntegrationStrategy,
-    ProjectRecord, ProviderId, RoutingPolicy, SteadloopConfig, TaskComplexity, TaskSpec,
-    TestOutcome, UpdateCheckState,
+    AGENT_TEMPLATES, AgentEventKind, AgentFiles, AgentRole, CheckOutcome, CriterionState,
+    EffortLevel, IntegrationStrategy, ProjectRecord, ProviderId, RoutingPolicy, SteadloopConfig,
+    TaskComplexity, TaskSpec, TestOutcome, UpdateCheckState, agent_template, agents_dir,
 };
 use steadloop_hosts::{
     AntigravityIntegration, ClaudeCodeIntegration, CodexIntegration, GenericMcpIntegration,
     HostIntegration, InstallScope, all_integrations,
 };
+use steadloop_providers::acp::AcpAdapter;
 use steadloop_providers::{AgentProvider, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter};
 use steadloop_runtime::{RuntimeEngine, scheduler::SchedulerLoop};
 use steadloop_storage::Storage;
@@ -48,6 +49,11 @@ enum Commands {
     Providers {
         #[command(subcommand)]
         action: ProviderAction,
+    },
+    /// Add agents with a settings file, and check them
+    Agents {
+        #[command(subcommand)]
+        action: AgentAction,
     },
     /// Manage tasks
     Tasks {
@@ -125,6 +131,19 @@ enum ProviderAction {
     Enable { id: String },
     Disable { id: String },
     ResetHealth { id: String },
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// List the agents that Steadloop can use, and files with mistakes
+    List,
+    /// Write the settings file of a ready-made agent
+    Add {
+        /// Leave out to see which agents are ready-made
+        id: Option<String>,
+    },
+    /// Start an added agent and see if it is signed in, without using quota
+    Check { id: String },
 }
 
 #[derive(Subcommand)]
@@ -334,6 +353,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Doctor => handle_doctor(&cfg, cli.json).await?,
         Commands::Providers { action } => handle_providers(&cfg, action, cli.json).await?,
+        Commands::Agents { action } => handle_agents(&cfg, action, cli.json).await?,
         Commands::Tasks { action } => handle_tasks(&cfg, action, cli.json).await?,
         Commands::Executions { task } => {
             let client = make_client(&cfg)?;
@@ -379,15 +399,131 @@ async fn run(cli: Cli) -> Result<()> {
 
 fn make_client(cfg: &SteadloopConfig) -> Result<ApiClient> {
     let token = cfg.ensure_auth_token()?;
-    Ok(ApiClient::new(&cfg.api_bind, token))
+    Ok(ApiClient::new(&cfg.api_bind, token)
+        .inside_agent(steadloop_core::started_by_steadloop_agent()))
 }
 
-fn default_providers() -> Vec<Arc<dyn AgentProvider>> {
-    vec![
+/// The built-in agents, and those that the user added with a file.
+fn all_providers(cfg: &SteadloopConfig) -> Vec<Arc<dyn AgentProvider>> {
+    let mut providers: Vec<Arc<dyn AgentProvider>> = vec![
         Arc::new(ClaudeCodeAdapter::default()),
         Arc::new(AntigravityAdapter::default()),
         Arc::new(CodexAdapter::default()),
-    ]
+    ];
+    let files = AgentFiles::load(&cfg.home_dir);
+    for problem in &files.problems {
+        tracing::warn!(
+            "skipped the agent file {}: {}",
+            problem.path.display(),
+            problem.message
+        );
+    }
+    for agent in files.agents {
+        if agent.may_run(cfg.billing.allow_api_fallback) {
+            providers.push(Arc::new(AcpAdapter::new(agent)));
+        } else {
+            tracing::warn!("{} is off: {PAID_AGENT_OFF}", agent.id);
+        }
+    }
+    providers
+}
+
+const PAID_AGENT_OFF: &str = "it is billed per request, and billing.allow_api_fallback is off";
+
+async fn handle_agents(cfg: &SteadloopConfig, action: AgentAction, json_out: bool) -> Result<()> {
+    match action {
+        AgentAction::List => {
+            let files = AgentFiles::load(&cfg.home_dir);
+            print_out(&files, json_out, || {
+                for id in [
+                    ProviderId::ClaudeCode,
+                    ProviderId::Antigravity,
+                    ProviderId::Codex,
+                ] {
+                    println!("{id} | built in");
+                }
+                for agent in &files.agents {
+                    let state = if agent.may_run(cfg.billing.allow_api_fallback) {
+                        String::new()
+                    } else {
+                        format!(" | off: {PAID_AGENT_OFF}")
+                    };
+                    println!("{} | {}{state}", agent.id, agent.path.display());
+                }
+                for problem in &files.problems {
+                    println!("skipped {}: {}", problem.path.display(), problem.message);
+                }
+            });
+        }
+        AgentAction::Add { id } => {
+            let ready: Vec<&str> = AGENT_TEMPLATES.iter().map(|(id, _)| *id).collect();
+            let Some(id) = id else {
+                print_out(&ready, json_out, || {
+                    println!("Ready-made agents: {}", ready.join(", "))
+                });
+                return Ok(());
+            };
+            let template = agent_template(&id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "there is no ready-made file for \"{id}\" (there is for: {}). To add another \
+                     agent, write {} yourself; docs/USAGE.md describes it",
+                    ready.join(", "),
+                    agents_dir(&cfg.home_dir).join("<id>.toml").display()
+                )
+            })?;
+            let dir = agents_dir(&cfg.home_dir);
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{id}.toml"));
+            // Never replaces a file that the user may have changed.
+            let mut file = std::fs::File::create_new(&path)
+                .map_err(|e| anyhow::anyhow!("can't create {}: {e}", path.display()))?;
+            file.write_all(template.as_bytes())?;
+            print_out(&serde_json::json!({ "path": path }), json_out, || {
+                println!(
+                    "Wrote {}\nNext: run `steadloop agents check {id}`, then restart the daemon.",
+                    path.display()
+                )
+            });
+        }
+        AgentAction::Check { id } => {
+            let files = AgentFiles::load(&cfg.home_dir);
+            let pid = ProviderId::parse(&id);
+            let Some(agent) = files.get(&pid) else {
+                if let Some(problem) = files
+                    .problems
+                    .iter()
+                    .find(|p| p.path.file_stem().is_some_and(|s| s == id.as_str()))
+                {
+                    anyhow::bail!("{}: {}", problem.path.display(), problem.message);
+                }
+                anyhow::bail!("no agent file for \"{id}\"; see `steadloop agents list`");
+            };
+            let untested = agent_template(&id).is_none();
+            let found = AcpAdapter::new(agent.clone()).check().await;
+            print_out(&found, json_out, || {
+                println!(
+                    "{} {} | installed={} | signed in={}",
+                    agent.settings.name,
+                    found.agent_version.as_deref().unwrap_or(""),
+                    found.installed,
+                    found.signed_in
+                );
+                if let Some(error) = &found.error {
+                    println!("{error}");
+                }
+                if untested {
+                    println!(
+                        "Steadloop has not been tested with this agent. It may run commands and \
+                         edit files anywhere without asking, and Steadloop can't prevent that."
+                    );
+                }
+            });
+            if !found.signed_in {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bool) -> Result<()> {
@@ -397,11 +533,8 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
             let token = cfg.ensure_auth_token()?;
             std::fs::write(&cfg.pid_file_path, std::process::id().to_string())?;
             let storage = Storage::open(&cfg.db_path)?;
-            let engine = Arc::new(RuntimeEngine::new(
-                cfg.clone(),
-                storage,
-                default_providers(),
-            ));
+            let engine = Arc::new(RuntimeEngine::new(cfg.clone(), storage, all_providers(cfg)));
+            engine.forget_removed_providers()?;
             let _ = engine.refresh_provider_health().await;
             let recovered = engine.reconcile_on_startup()?;
             if !recovered.is_empty() {
@@ -664,7 +797,7 @@ fn is_pid_alive(pid: &str) -> bool {
 
 async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
     let mut provider_reports = Vec::new();
-    for p in default_providers() {
+    for p in all_providers(cfg) {
         provider_reports.push(p.health().await);
     }
     let host_reports: Vec<_> = all_integrations().into_iter().map(|h| h.detect()).collect();
@@ -935,7 +1068,7 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
                     );
                     if let Some(ref sid) = live.provider_session_id {
                         println!("  Provider Session ID: {sid}");
-                        if let Some(cmd) = format_resume_cmd(&live.provider, sid) {
+                        if let Some(cmd) = format_resume_cmd(cfg, &live.provider, sid) {
                             println!("  Resume Cmd (active lease — cancel first): {cmd}");
                         }
                     }
@@ -943,7 +1076,7 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
                     && let Some(ref sid) = last_exec.provider_session_id
                 {
                     println!("  Last Provider Session ID: {sid}");
-                    if let Some(cmd) = format_resume_cmd(&last_exec.provider, sid) {
+                    if let Some(cmd) = format_resume_cmd(cfg, &last_exec.provider, sid) {
                         println!("  Resume Cmd: {cmd}");
                     }
                 }
@@ -1271,12 +1404,18 @@ fn render_systemd_unit(bin_path: &str, _steadloop_home: &std::path::Path) -> Str
     )
 }
 
-fn format_resume_cmd(provider: &ProviderId, session_id: &str) -> Option<String> {
+fn format_resume_cmd(
+    cfg: &SteadloopConfig,
+    provider: &ProviderId,
+    session_id: &str,
+) -> Option<String> {
     match provider {
         ProviderId::ClaudeCode => Some(format!("claude --resume {session_id}")),
         ProviderId::Antigravity => Some(format!("agy --resume {session_id}")),
         ProviderId::Codex => Some(format!("codex exec resume {session_id}")),
-        ProviderId::Custom(_) => None,
+        ProviderId::Custom(_) => AgentFiles::load(&cfg.home_dir)
+            .get(provider)?
+            .resume_command(session_id),
     }
 }
 

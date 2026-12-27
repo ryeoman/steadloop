@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use uuid::Uuid;
 
@@ -40,8 +40,8 @@ define_uuid_id!(ExecutionId);
 define_uuid_id!(CheckpointId);
 define_uuid_id!(ProjectId);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Written to JSON as a plain string, such as `"claude_code"` or `"opencode"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     ClaudeCode,
     Antigravity,
@@ -72,5 +72,52 @@ impl ProviderId {
 impl fmt::Display for ProviderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_str())
+    }
+}
+
+impl Serialize for ProviderId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Id(String),
+            /// How versions up to 0.6 wrote an id that is not built in.
+            Legacy {
+                custom: String,
+            },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Id(id) | Repr::Legacy { custom: id } => ProviderId::parse(&id),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_ids_are_plain_strings_in_json() {
+        for (id, json) in [
+            (ProviderId::ClaudeCode, r#""claude_code""#),
+            (ProviderId::Custom("opencode".into()), r#""opencode""#),
+        ] {
+            assert_eq!(serde_json::to_string(&id).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ProviderId>(json).unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn provider_ids_from_older_versions_still_load() {
+        assert_eq!(
+            serde_json::from_str::<ProviderId>(r#"{"custom":"opencode"}"#).unwrap(),
+            ProviderId::Custom("opencode".into())
+        );
     }
 }

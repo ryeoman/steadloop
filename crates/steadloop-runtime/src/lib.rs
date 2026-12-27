@@ -193,6 +193,17 @@ impl RuntimeEngine {
             .collect()
     }
 
+    /// Drops the health of agents that are no longer set up, so that they don't show up in the app
+    /// or get picked for a task.
+    pub fn forget_removed_providers(&self) -> Result<()> {
+        for record in self.storage.list_provider_health()? {
+            if !self.providers.contains_key(&record.provider) {
+                self.storage.delete_provider_health(&record.provider)?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn refresh_provider_health(&self) -> Result<Vec<ProviderHealthRecord>> {
         let mut probed = Vec::with_capacity(self.providers.len());
         for (pid, provider) in &self.providers {
@@ -3335,6 +3346,21 @@ mod tests {
 
         let blocked = engine.run_task_to_settlement(&downstream.id).await.unwrap();
         assert_eq!(blocked.state, TaskState::Blocked);
+    }
+
+    #[test]
+    fn removed_agents_are_forgotten_and_the_rest_are_kept() {
+        let engine = test_engine_with_mock_provider(ProviderId::ClaudeCode);
+        for id in [ProviderId::ClaudeCode, ProviderId::Custom("gone".into())] {
+            engine
+                .storage
+                .upsert_provider_health(&ProviderHealthRecord::unknown(id))
+                .unwrap();
+        }
+        engine.forget_removed_providers().unwrap();
+        let left = engine.storage.list_provider_health().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].provider, ProviderId::ClaudeCode);
     }
 
     #[tokio::test]

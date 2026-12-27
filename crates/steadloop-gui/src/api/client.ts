@@ -60,6 +60,11 @@ export const api = {
       limit,
       waitMs,
     }),
+  getAddedAgentResumeCommand: (provider: string, sessionId: string) =>
+    invoke<string | null>("get_added_agent_resume_command", {
+      provider,
+      sessionId,
+    }),
   listActiveSessions: () =>
     invoke<Record<string, LiveSessionSnapshot>>("list_active_sessions"),
 

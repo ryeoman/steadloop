@@ -5,6 +5,19 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Set on every agent that Steadloop starts, and inherited by the tools that the agent starts.
+pub const DELEGATION_DEPTH_ENV: &str = "STEADLOOP_DELEGATION_DEPTH";
+
+/// True when this process was started by an agent that is working on a Steadloop task.
+pub fn started_by_steadloop_agent() -> bool {
+    std::env::var(DELEGATION_DEPTH_ENV).is_ok_and(|depth| is_nested_depth(&depth))
+}
+
+/// A value that can't be read counts as nested, so that a mistake can't lift the limit.
+fn is_nested_depth(depth: &str) -> bool {
+    depth.trim().parse::<u32>().map_or(true, |depth| depth > 0)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProfileConfig {
     pub high_reasoning: Option<String>,
@@ -181,6 +194,13 @@ impl SteadloopConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_depth_zero_is_outside_an_agent() {
+        assert!(!is_nested_depth("0"));
+        assert!(is_nested_depth("1"));
+        assert!(is_nested_depth("not a number"));
+    }
 
     #[test]
     fn legacy_config_toml_deserializes_with_v06_defaults() {
