@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use steadloop_core::{
-    AgentEventKind, AgentRole, BlockedReason, EffortLevel, ExecutionStatus, FailureKind,
-    ProviderId, ProviderState, RoutingPolicy, SteadloopConfig, SteadloopError, TaskComplexity,
-    TaskSpec, TaskState,
+    AgentEventKind, AgentRole, BlockedReason, CriterionState, EffortLevel, ExecutionId,
+    ExecutionStatus, FailureKind, ProviderId, ProviderState, RoutingPolicy, SteadloopConfig,
+    SteadloopError, TaskComplexity, TaskSpec, TaskState, TestOutcome, parse_test_output,
 };
 use steadloop_providers::{AgentProvider, MockBehavior, MockProvider};
 use steadloop_runtime::RuntimeEngine;
@@ -268,6 +268,18 @@ async fn startup_recovery_and_recursion_guard() {
         )
         .unwrap();
 
+    // What the agent said before the crash is only in the event log.
+    engine
+        .storage
+        .append_execution_event(
+            &t.id,
+            &ExecutionId::new(),
+            1,
+            &ProviderId::ClaudeCode,
+            &say("STEADLOOP DONE: wrote crash_partial.txt"),
+        )
+        .unwrap();
+
     let recovered = engine.reconcile_on_startup().unwrap();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].state, TaskState::Handoff);
@@ -277,6 +289,7 @@ async fn startup_recovery_and_recursion_guard() {
         cp.changed_files
             .contains(&PathBuf::from("crash_partial.txt"))
     );
+    assert_eq!(cp.progress.completed_steps, ["wrote crash_partial.txt"]);
 
     let settled = engine.run_task_to_settlement(&t.id).await.unwrap();
     assert_eq!(settled.state, TaskState::ReviewRequired);
@@ -369,6 +382,7 @@ async fn session_events_persist_across_failover_and_redact_secrets() {
                 ok: true,
                 output_summary: "read 10 bytes".into(),
                 duration_ms: Some(5),
+                test_results: None,
             },
         ],
         succeed: true,
@@ -509,4 +523,167 @@ async fn run_cut_short_after_edits_reaches_review_with_a_warning() {
     let warning = done.last_error.unwrap();
     assert!(warning.contains("stopped before finishing"), "{warning}");
     assert!(warning.contains("may be incomplete"), "{warning}");
+}
+
+fn say(text: &str) -> AgentEventKind {
+    AgentEventKind::AssistantDelta {
+        text: text.into(),
+        is_thinking: false,
+    }
+}
+
+fn run_tests(call_id: &str, output: &str, ok: bool) -> [AgentEventKind; 2] {
+    [
+        AgentEventKind::ToolCallStarted {
+            call_id: Some(call_id.into()),
+            tool_name: "Bash".into(),
+            input_summary: "cargo test".into(),
+            command: Some("cargo test".into()),
+            file_path: None,
+            old_text: None,
+            new_text: None,
+            input_json: None,
+        },
+        AgentEventKind::ToolCallFinished {
+            call_id: Some(call_id.into()),
+            tool_name: "Bash".into(),
+            ok,
+            output_summary: "running 3 tests".into(),
+            duration_ms: None,
+            test_results: parse_test_output(output),
+        },
+    ]
+}
+
+fn stopped_by(kind: FailureKind, events: Vec<AgentEventKind>, file: &str) -> MockBehavior {
+    MockBehavior::Scripted {
+        events,
+        succeed: false,
+        output: String::new(),
+        error_kind: Some(kind),
+        error_message: Some("usage limit reached".into()),
+        files_to_write: vec![(file.into(), "partial\n".into())],
+    }
+}
+
+#[tokio::test]
+async fn mid_task_handoffs_carry_work_tests_and_criteria_to_every_later_agent() {
+    let home = TempDir::new().unwrap();
+    let repo = init_git_repo();
+    let claude = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+    let codex = Arc::new(MockProvider::new(ProviderId::Codex));
+    let agy = Arc::new(MockProvider::new(ProviderId::Antigravity));
+
+    let mut events = vec![say("STEADLOOP DONE: added the par")];
+    events.push(say("ser\nSTEADLOOP CRITERION 1 MET: parser tests pass\n"));
+    events.extend(run_tests(
+        "c1",
+        "test cli::help ... FAILED\ntest result: FAILED. 2 passed; 1 failed;",
+        false,
+    ));
+    events.push(say("STEADLOOP CRITERION 2 NOT MET: help text is missing\n\
+         Next I will write the help text with key sk-ant-api03-verysecret123456."));
+    claude.push_behavior(stopped_by(FailureKind::RateLimit, events, "parser.rs"));
+    // The second agent stops before it does anything, which must not lose Claude's progress.
+    codex.push_behavior(stopped_by(
+        FailureKind::AuthError,
+        vec![say("Please log in.")],
+        "parser.rs",
+    ));
+
+    let engine = setup_engine(&home, vec![claude.clone(), codex.clone(), agy.clone()]);
+    engine.refresh_provider_health().await.unwrap();
+    engine
+        .set_provider_disabled(&ProviderId::Antigravity, true)
+        .unwrap();
+    let mut spec = make_spec(&repo, RoutingPolicy::PreferClaude, None);
+    spec.acceptance_criteria = vec![
+        "parser works".into(),
+        "--help is documented".into(),
+        "changelog updated".into(),
+    ];
+    let t = engine.submit_task(&spec).unwrap();
+    let blocked = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(blocked.state, TaskState::Blocked);
+    engine
+        .set_provider_disabled(&ProviderId::Antigravity, false)
+        .unwrap();
+    engine.refresh_provider_health().await.unwrap();
+    engine.resume_task(&t.id).unwrap();
+    let done = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    assert_eq!(done.assigned_provider, Some(ProviderId::Antigravity));
+
+    let first = &claude.seen_prompts()[0];
+    assert!(first.contains("STEADLOOP CRITERION <number> MET"));
+    assert!(!first.contains("HANDOFF CHECKPOINT"));
+
+    for prompt in [&codex.seen_prompts()[0], &agy.seen_prompts()[0]] {
+        for expected in [
+            "HANDOFF CHECKPOINT",
+            "may be incomplete",
+            "- added the parser\n",
+            "- FAILED: `cargo test` (2 passed, 1 failed; failing: cli::help)\n",
+            "1. MET: parser works (parser tests pass)\n",
+            "2. NOT MET: --help is documented (help text is missing)\n",
+            "3. NOT REPORTED: changelog updated\n",
+            "> Next I will write the help text",
+            "parser.rs",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "missing {expected:?} in:\n{prompt}"
+            );
+        }
+        assert!(!prompt.contains("verysecret123456"));
+        assert!(!prompt.contains("Please log in."));
+    }
+
+    let cps = engine.storage.list_checkpoints(&t.id).unwrap();
+    assert_eq!(cps.len(), 2);
+    assert_eq!(cps[0].progress, cps[1].progress);
+    let run = &cps[0].progress.last_test_results[0];
+    assert_eq!(run.outcome, TestOutcome::Failed);
+    assert_eq!(run.provider, ProviderId::ClaudeCode);
+    let met = &cps[0].progress.criteria[0];
+    assert_eq!(met.state, CriterionState::Met);
+    assert_eq!(met.reported_by, Some(ProviderId::ClaudeCode));
+    assert!(cps[0].completed_summary.contains("added the parser"));
+    assert!(cps[0].remaining_work.contains("changelog updated"));
+    assert!(!cps[0].remaining_work.contains("parser works"));
+}
+
+#[tokio::test]
+async fn handoff_after_a_reviewed_run_uses_the_newest_progress() {
+    let home = TempDir::new().unwrap();
+    let repo = init_git_repo();
+    let claude = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+    let agy = Arc::new(MockProvider::new(ProviderId::Antigravity));
+    claude.push_behavior(stopped_by(
+        FailureKind::RateLimit,
+        run_tests("c1", "test result: FAILED. 2 passed; 1 failed;", false).into(),
+        "part1.txt",
+    ));
+    agy.push_behavior(MockBehavior::Scripted {
+        events: run_tests("a1", "test result: ok. 3 passed; 0 failed;", true).into(),
+        succeed: true,
+        output: "done".into(),
+        error_kind: None,
+        error_message: None,
+        files_to_write: vec![("part2.txt".into(), "done\n".into())],
+    });
+
+    let engine = setup_engine(&home, vec![claude, agy.clone()]);
+    engine.refresh_provider_health().await.unwrap();
+    let t = engine
+        .submit_task(&make_spec(&repo, RoutingPolicy::PreferClaude, None))
+        .unwrap();
+    engine.run_task_to_settlement(&t.id).await.unwrap();
+    engine.request_changes(&t.id, "add docs").unwrap();
+    engine.run_task_to_settlement(&t.id).await.unwrap();
+
+    let prompts = agy.seen_prompts();
+    assert!(prompts[0].contains("- FAILED: `cargo test` (2 passed, 1 failed)"));
+    assert!(prompts[1].contains("- PASSED: `cargo test` (3 passed, 0 failed)"));
+    assert!(!prompts[1].contains("- FAILED"));
 }

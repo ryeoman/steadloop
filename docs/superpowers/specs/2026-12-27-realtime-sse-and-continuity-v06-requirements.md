@@ -420,7 +420,7 @@ Kept out of `v0.6.0` to protect delivery focus, but finalized now so `v0.6.0` ch
 ---
 
 ### 5.5 Deferred Backlog (`v0.7+`)
-- **`F2.4` — Structured Checkpoint Verification Ledger:** Capture structured `last_test_results` and per-acceptance-criterion status inside `Checkpoint` so the receiving provider gets exact pass/fail state instead of a generic summary string.
+- **`F2.4` — Structured Checkpoint Verification Ledger:** Capture structured `last_test_results` and per-acceptance-criterion status inside `Checkpoint` so the receiving provider gets exact pass/fail state instead of a generic summary string. *(Implemented after v0.6; see `docs/EXECUTION-LIFECYCLE.md` §4.)*
 
 ---
 

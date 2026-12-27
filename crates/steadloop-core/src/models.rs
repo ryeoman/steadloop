@@ -353,7 +353,61 @@ pub struct Checkpoint {
     pub remaining_work: String,
     pub failure_kind: Option<FailureKind>,
     pub error_summary: Option<String>,
+    #[serde(default)]
+    pub progress: CheckpointProgress,
     pub created_at: DateTime<Utc>,
+}
+
+/// How far the task got, for the next agent. See [`crate::progress_from_events`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckpointProgress {
+    /// Steps that agents reported as finished, oldest first.
+    pub completed_steps: Vec<String>,
+    /// The last run of each distinct test command, oldest first.
+    pub last_test_results: Vec<TestRun>,
+    /// One entry per acceptance criterion, in the task's order.
+    pub criteria: Vec<CriterionProgress>,
+    /// The end of the last working agent's reply.
+    pub last_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOutcome {
+    Passed,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestRun {
+    pub command: String,
+    pub outcome: TestOutcome,
+    pub counts: Option<TestSummary>,
+    pub summary: String,
+    pub provider: ProviderId,
+    pub attempt_number: u32,
+    /// An agent edited files after this run, so the result may be out of date.
+    pub edited_since: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionState {
+    Met,
+    NotMet,
+    Unreported,
+}
+
+/// What an agent claimed about one acceptance criterion. Steadloop does not verify the claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriterionProgress {
+    pub criterion: String,
+    pub state: CriterionState,
+    pub note: Option<String>,
+    pub reported_by: Option<ProviderId>,
+    pub attempt_number: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,7 +463,7 @@ pub struct ProjectRecord {
     pub run_command: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestSummary {
     pub passed: u32,
     pub failed: u32,
@@ -515,6 +569,9 @@ pub enum AgentEventKind {
         ok: bool,
         output_summary: String,
         duration_ms: Option<u64>,
+        /// Test totals found in the full output, which `output_summary` cuts short.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_results: Option<TestSummary>,
     },
     UsageUpdated {
         input_tokens: Option<u64>,

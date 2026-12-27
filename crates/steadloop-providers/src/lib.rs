@@ -1289,14 +1289,21 @@ mod tests {
     /// Runs the real adapter against a fake CLI that prints the given output and exits.
     #[cfg(unix)]
     async fn run_fake_cli(cli: Cli, stdout: &str, stderr: &str, exit: &str) -> AgentResult {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("steadloop-fake-{}", ExecutionId::new()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("out"), format!("{stdout}\n")).unwrap();
         std::fs::write(dir.join("err"), stderr).unwrap();
         let bin = dir.join("cli");
-        std::fs::write(&bin, format!("#!/bin/sh\ncat out\ncat err >&2\n{exit}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!("#!/bin/sh\ncat out\ncat err >&2\n{exit}\n");
+        std::fs::write(dir.join("script"), script).unwrap();
+        // Another process creates the executable. If this one did, a child that a parallel test
+        // starts meanwhile could inherit the open file, and running it would fail as "busy".
+        let installed = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([&dir.join("script"), &bin])
+            .status()
+            .unwrap();
+        assert!(installed.success());
         let binary = bin.to_string_lossy().into_owned();
         let adapter: Box<dyn AgentProvider> = match cli {
             Cli::Claude => Box::new(ClaudeCodeAdapter { binary }),

@@ -8,17 +8,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use steadloop_core::{
-    AgentEvent, AgentEventKind, BlockedReason, Checkpoint, CheckpointId, ExecutionId,
-    ExecutionRecord, ExecutionStatus, FailureKind, IntegrationCheck, IntegrationResult,
-    IntegrationStrategy, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord, ProviderId,
-    ProviderState, Result, SessionPhase, SteadloopConfig, SteadloopError, StreamPayload,
-    SyncSnapshot, TaskConflictInfo, TaskId, TaskRecord, TaskSpec, TaskState, UsageMetadata,
-    WorktreeCleanupResult, redact_secrets, truncate_utf8,
+    AgentEvent, AgentEventKind, BlockedReason, Checkpoint, CheckpointId, CheckpointProgress,
+    CriterionState, ExecutionId, ExecutionRecord, ExecutionStatus, FailureKind, IntegrationCheck,
+    IntegrationResult, IntegrationStrategy, LiveSessionSnapshot, ProjectRecord,
+    ProviderHealthRecord, ProviderId, ProviderState, Result, SessionPhase, SteadloopConfig,
+    SteadloopError, StreamPayload, SyncSnapshot, TaskConflictInfo, TaskId, TaskRecord, TaskSpec,
+    TaskState, TestOutcome, TestSummary, UsageMetadata, WorktreeCleanupResult,
+    progress_from_events, progress_note_instructions, redact_secrets, truncate_utf8,
 };
 use steadloop_providers::{AgentProvider, ExecutionRequest, ProviderStreamEvent};
 use steadloop_router::TaskRouter;
 use steadloop_storage::Storage;
-use steadloop_worktree::WorktreeManager;
+use steadloop_worktree::{WorktreeManager, WorktreeSnapshot};
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1008,27 +1009,16 @@ impl RuntimeEngine {
                 && wt_path.exists()
             {
                 let snap = self.worktrees.inspect_worktree(wt_path)?;
-                let cp = Checkpoint {
-                    id: CheckpointId::new(),
-                    task_id: task.id.clone(),
-                    attempt_number: task.attempt_count,
-                    previous_provider: task.assigned_provider.clone(),
-                    previous_model: task.assigned_model.clone(),
-                    worktree_path: snap.worktree_path,
-                    branch_name: snap.branch_name,
-                    base_commit_sha: snap.base_commit_sha,
-                    git_status: snap.status_porcelain,
-                    changed_files: snap.changed_files,
-                    diff_stat: snap.diff_stat,
-                    diff_excerpt: snap.diff_excerpt,
-                    completed_summary: "Recovered partial work after daemon interruption."
-                        .to_string(),
-                    remaining_work: "Inspect worktree diff and continue remaining work."
-                        .to_string(),
-                    failure_kind: Some(FailureKind::CliCrash),
-                    error_summary: Some("daemon restarted while task was in flight".into()),
-                    created_at: Utc::now(),
-                };
+                let cp = self.new_checkpoint(
+                    &task,
+                    task.assigned_provider.clone(),
+                    task.assigned_model.clone(),
+                    snap,
+                    "Recovered partial work after daemon interruption.".to_string(),
+                    "Inspect worktree diff and continue remaining work.",
+                    Some(FailureKind::CliCrash),
+                    Some("daemon restarted while task was in flight".into()),
+                )?;
                 self.storage.save_checkpoint(&cp)?;
                 if task.state == TaskState::Running {
                     let _ = self.transition_and_publish(
@@ -1063,6 +1053,76 @@ impl RuntimeEngine {
         }
 
         Ok(reconciled)
+    }
+
+    /// Snapshots the worktree together with the progress its agents made. `stopped_because` and
+    /// `next_step` are the fallback text for when no agent reported anything.
+    #[allow(clippy::too_many_arguments)]
+    fn new_checkpoint(
+        &self,
+        task: &TaskRecord,
+        previous_provider: Option<ProviderId>,
+        previous_model: Option<String>,
+        snap: WorktreeSnapshot,
+        stopped_because: String,
+        next_step: &str,
+        failure_kind: Option<FailureKind>,
+        error_summary: Option<String>,
+    ) -> Result<Checkpoint> {
+        let progress = self.collect_progress(task)?;
+        let mut completed_summary = stopped_because;
+        if !progress.completed_steps.is_empty() {
+            completed_summary.push_str(&format!(
+                " Reported done: {}.",
+                progress.completed_steps.join("; ")
+            ));
+        }
+        let mut remaining_work = next_step.to_string();
+        let open: Vec<&str> = progress
+            .criteria
+            .iter()
+            .filter(|c| c.state != CriterionState::Met)
+            .map(|c| c.criterion.as_str())
+            .collect();
+        if !open.is_empty() {
+            remaining_work.push_str(&format!(
+                " Criteria not reported as met: {}.",
+                open.join("; ")
+            ));
+        }
+        Ok(Checkpoint {
+            id: CheckpointId::new(),
+            task_id: task.id.clone(),
+            attempt_number: task.attempt_count,
+            previous_provider,
+            previous_model,
+            worktree_path: snap.worktree_path,
+            branch_name: snap.branch_name,
+            base_commit_sha: snap.base_commit_sha,
+            git_status: snap.status_porcelain,
+            changed_files: snap.changed_files,
+            diff_stat: snap.diff_stat,
+            diff_excerpt: snap.diff_excerpt,
+            completed_summary,
+            remaining_work,
+            failure_kind,
+            error_summary,
+            progress,
+            created_at: Utc::now(),
+        })
+    }
+
+    fn collect_progress(&self, task: &TaskRecord) -> Result<CheckpointProgress> {
+        let mut events: Vec<AgentEvent> = Vec::new();
+        loop {
+            let after = events.last().map_or(0, |e| e.seq);
+            let page = self.storage.list_execution_events(&task.id, after, 1000)?;
+            if page.is_empty() {
+                break;
+            }
+            events.extend(page);
+        }
+        Ok(progress_from_events(&events, &task.acceptance_criteria))
     }
 
     pub fn check_dependencies(&self, task: &TaskRecord) -> Result<DependencyStatus> {
@@ -1332,7 +1392,11 @@ impl RuntimeEngine {
                 ),
             );
 
-            let latest_cp = self.storage.latest_checkpoint(task_id)?;
+            let mut latest_cp = self.storage.latest_checkpoint(task_id)?;
+            if let Some(cp) = latest_cp.as_mut() {
+                // A run that ended in review saves no checkpoint, so this one may be behind.
+                cp.progress = self.collect_progress(&task)?;
+            }
             let prev_changed_files_len = latest_cp
                 .as_ref()
                 .map(|c| c.changed_files.len())
@@ -1782,29 +1846,19 @@ impl RuntimeEngine {
                 match intent {
                     PreemptionIntent::Cancel => unreachable!("handled above"),
                     PreemptionIntent::PauseAndCheckpoint => {
-                        let cp = Checkpoint {
-                            id: CheckpointId::new(),
-                            task_id: task.id.clone(),
-                            attempt_number: task.attempt_count,
-                            previous_provider: Some(decision.provider.clone()),
-                            previous_model: Some(result.model.clone()),
-                            worktree_path: snap.worktree_path,
-                            branch_name: snap.branch_name,
-                            base_commit_sha: snap.base_commit_sha,
-                            git_status: snap.status_porcelain,
-                            changed_files: snap.changed_files,
-                            diff_stat: snap.diff_stat,
-                            diff_excerpt: snap.diff_excerpt,
-                            completed_summary: format!(
+                        let cp = self.new_checkpoint(
+                            &task,
+                            Some(decision.provider.clone()),
+                            Some(result.model.clone()),
+                            snap,
+                            format!(
                                 "Paused by user during {} ({}) attempt #{}.",
                                 decision.provider, result.model, task.attempt_count
                             ),
-                            remaining_work: "Resume from current worktree state when ready."
-                                .to_string(),
-                            failure_kind: None,
-                            error_summary: Some("paused by user".to_string()),
-                            created_at: Utc::now(),
-                        };
+                            "Resume from current worktree state when ready.",
+                            None,
+                            Some("paused by user".to_string()),
+                        )?;
                         self.storage.save_checkpoint(&cp)?;
                         self.transition_and_publish(
                             task_id,
@@ -1825,30 +1879,19 @@ impl RuntimeEngine {
                         let reason_msg = reason
                             .clone()
                             .unwrap_or_else(|| "manual handoff requested".to_string());
-                        let cp = Checkpoint {
-                            id: CheckpointId::new(),
-                            task_id: task.id.clone(),
-                            attempt_number: task.attempt_count,
-                            previous_provider: Some(decision.provider.clone()),
-                            previous_model: Some(result.model.clone()),
-                            worktree_path: snap.worktree_path,
-                            branch_name: snap.branch_name,
-                            base_commit_sha: snap.base_commit_sha,
-                            git_status: snap.status_porcelain,
-                            changed_files: snap.changed_files,
-                            diff_stat: snap.diff_stat,
-                            diff_excerpt: snap.diff_excerpt,
-                            completed_summary: format!(
+                        let cp = self.new_checkpoint(
+                            &task,
+                            Some(decision.provider.clone()),
+                            Some(result.model.clone()),
+                            snap,
+                            format!(
                                 "Manual handoff from {} ({}) attempt #{}.",
                                 decision.provider, result.model, task.attempt_count
                             ),
-                            remaining_work:
-                                "Inspect existing diff in worktree and continue remaining work."
-                                    .to_string(),
-                            failure_kind: None,
-                            error_summary: Some(reason_msg.clone()),
-                            created_at: Utc::now(),
-                        };
+                            "Inspect existing diff in worktree and continue remaining work.",
+                            None,
+                            Some(reason_msg.clone()),
+                        )?;
                         self.storage.save_checkpoint(&cp)?;
                         self.transition_and_publish(
                             task_id,
@@ -1914,30 +1957,19 @@ impl RuntimeEngine {
                         continue;
                     }
                     PreemptionIntent::ShutdownHandoff => {
-                        let cp = Checkpoint {
-                            id: CheckpointId::new(),
-                            task_id: task.id.clone(),
-                            attempt_number: task.attempt_count,
-                            previous_provider: Some(decision.provider.clone()),
-                            previous_model: Some(result.model.clone()),
-                            worktree_path: snap.worktree_path,
-                            branch_name: snap.branch_name,
-                            base_commit_sha: snap.base_commit_sha,
-                            git_status: snap.status_porcelain,
-                            changed_files: snap.changed_files,
-                            diff_stat: snap.diff_stat,
-                            diff_excerpt: snap.diff_excerpt,
-                            completed_summary: format!(
+                        let cp = self.new_checkpoint(
+                            &task,
+                            Some(decision.provider.clone()),
+                            Some(result.model.clone()),
+                            snap,
+                            format!(
                                 "Interrupted by daemon shutdown during {} ({}).",
                                 decision.provider, result.model
                             ),
-                            remaining_work:
-                                "Resume from current worktree state on next daemon startup."
-                                    .to_string(),
-                            failure_kind: None,
-                            error_summary: Some("daemon shutdown".to_string()),
-                            created_at: Utc::now(),
-                        };
+                            "Resume from current worktree state on next daemon startup.",
+                            None,
+                            Some("daemon shutdown".to_string()),
+                        )?;
                         self.storage.save_checkpoint(&cp)?;
                         self.transition_and_publish(
                             task_id,
@@ -2033,25 +2065,16 @@ impl RuntimeEngine {
                 && transient_retries_on_current < self.config.max_transient_retries
             {
                 transient_retries_on_current += 1;
-                let cp = Checkpoint {
-                    id: CheckpointId::new(),
-                    task_id: task.id.clone(),
-                    attempt_number: task.attempt_count,
-                    previous_provider: Some(decision.provider.clone()),
-                    previous_model: Some(result.model.clone()),
-                    worktree_path: snap.worktree_path,
-                    branch_name: snap.branch_name,
-                    base_commit_sha: snap.base_commit_sha,
-                    git_status: snap.status_porcelain,
-                    changed_files: snap.changed_files,
-                    diff_stat: snap.diff_stat,
-                    diff_excerpt: snap.diff_excerpt,
-                    completed_summary: format!("Transient failure on {}", decision.provider),
-                    remaining_work: "Retry from current worktree state.".to_string(),
-                    failure_kind: Some(fk),
-                    error_summary: Some(err_msg.clone()),
-                    created_at: Utc::now(),
-                };
+                let cp = self.new_checkpoint(
+                    &task,
+                    Some(decision.provider.clone()),
+                    Some(result.model.clone()),
+                    snap,
+                    format!("Transient failure on {}", decision.provider),
+                    "Retry from current worktree state.",
+                    Some(fk),
+                    Some(err_msg.clone()),
+                )?;
                 self.storage.save_checkpoint(&cp)?;
                 self.transition_and_publish(
                     task_id,
@@ -2077,29 +2100,19 @@ impl RuntimeEngine {
             transient_retries_on_current = 0;
             excluded.push(decision.provider.clone());
 
-            let cp = Checkpoint {
-                id: CheckpointId::new(),
-                task_id: task.id.clone(),
-                attempt_number: task.attempt_count,
-                previous_provider: Some(decision.provider.clone()),
-                previous_model: Some(result.model.clone()),
-                worktree_path: snap.worktree_path,
-                branch_name: snap.branch_name,
-                base_commit_sha: snap.base_commit_sha,
-                git_status: snap.status_porcelain,
-                changed_files: snap.changed_files,
-                diff_stat: snap.diff_stat,
-                diff_excerpt: snap.diff_excerpt,
-                completed_summary: format!(
+            let cp = self.new_checkpoint(
+                &task,
+                Some(decision.provider.clone()),
+                Some(result.model.clone()),
+                snap,
+                format!(
                     "Previous attempt by {} ({}) stopped with {:?}.",
                     decision.provider, result.model, fk
                 ),
-                remaining_work: "Inspect existing diff in worktree and complete remaining work."
-                    .to_string(),
-                failure_kind: Some(fk),
-                error_summary: Some(err_msg.clone()),
-                created_at: Utc::now(),
-            };
+                "Inspect existing diff in worktree and complete remaining work.",
+                Some(fk),
+                Some(err_msg.clone()),
+            )?;
             self.storage.save_checkpoint(&cp)?;
 
             self.transition_and_publish(
@@ -2246,12 +2259,17 @@ fn sanitize_event_kind(kind: AgentEventKind) -> AgentEventKind {
             ok,
             output_summary,
             duration_ms,
+            test_results,
         } => AgentEventKind::ToolCallFinished {
             call_id,
             tool_name: clean_field(&tool_name),
             ok,
             output_summary: clean_field(&output_summary),
             duration_ms,
+            test_results: test_results.map(|t| TestSummary {
+                summary: clean_field(&t.summary),
+                ..t
+            }),
         },
         AgentEventKind::UsageUpdated {
             input_tokens,
@@ -2538,32 +2556,103 @@ fn build_prompt(task: &TaskRecord, checkpoint: Option<&Checkpoint>) -> String {
     );
     if !task.acceptance_criteria.is_empty() {
         prompt.push_str("\nAcceptance Criteria:\n");
-        for c in &task.acceptance_criteria {
-            prompt.push_str(&format!("- {c}\n"));
+        for (i, c) in task.acceptance_criteria.iter().enumerate() {
+            prompt.push_str(&format!("{}. {c}\n", i + 1));
         }
     }
+    prompt.push_str(&progress_note_instructions(
+        !task.acceptance_criteria.is_empty(),
+    ));
     if let Some(cp) = checkpoint {
-        let files: Vec<String> = cp
-            .changed_files
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        prompt.push_str(&format!(
-            "\n--- HANDOFF CHECKPOINT (Attempt #{}) ---\n\
-            Previous Provider: {:?}\n\
-            Summary: {}\n\
-            Already Modified/Untracked Files: {}\n\
-            Diff Stat:\n{}\n\
-            CRITICAL CONTINUATION RULE: Inspect the existing Git diff and files in this worktree first. \
-            Do NOT redo completed work or discard existing partial changes. Continue only the remaining unfinished work.\n",
-            cp.attempt_number,
-            cp.previous_provider,
-            cp.completed_summary,
-            if files.is_empty() { "none".to_string() } else { files.join(", ") },
-            cp.diff_stat,
-        ));
+        prompt.push_str(&handoff_section(cp));
     }
     prompt
+}
+
+fn handoff_section(cp: &Checkpoint) -> String {
+    let files: Vec<String> = cp
+        .changed_files
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let mut out = format!(
+        "\n--- HANDOFF CHECKPOINT (Attempt #{}) ---\n\
+        Previous Provider: {}\n\
+        Why It Stopped: {}\n",
+        cp.attempt_number,
+        cp.previous_provider
+            .as_ref()
+            .map_or("unknown".to_string(), |p| p.to_string()),
+        cp.error_summary.as_deref().unwrap_or("unknown"),
+    );
+
+    // Real agents write a note some time after the edit, or save their notes for the end.
+    out.push_str(
+        "\nWork Reported Done (may be incomplete; the files listed below can hold more):\n",
+    );
+    if cp.progress.completed_steps.is_empty() {
+        out.push_str("- nothing was reported\n");
+    }
+    for step in &cp.progress.completed_steps {
+        out.push_str(&format!("- {step}\n"));
+    }
+
+    out.push_str("\nLast Test Results:\n");
+    if cp.progress.last_test_results.is_empty() {
+        out.push_str("- no test run was recorded\n");
+    }
+    for run in &cp.progress.last_test_results {
+        let outcome = match run.outcome {
+            TestOutcome::Passed => "PASSED",
+            TestOutcome::Failed => "FAILED",
+            TestOutcome::Unknown => "UNKNOWN",
+        };
+        out.push_str(&format!("- {outcome}: `{}` ({})", run.command, run.summary));
+        if run.edited_since {
+            out.push_str(" [files were edited after this run]");
+        }
+        out.push('\n');
+    }
+
+    if !cp.progress.criteria.is_empty() {
+        out.push_str(
+            "\nAcceptance Criteria Status (claims by earlier agents, not verified by Steadloop):\n",
+        );
+    }
+    for (i, c) in cp.progress.criteria.iter().enumerate() {
+        let state = match c.state {
+            CriterionState::Met => "MET",
+            CriterionState::NotMet => "NOT MET",
+            CriterionState::Unreported => "NOT REPORTED",
+        };
+        out.push_str(&format!("{}. {state}: {}", i + 1, c.criterion));
+        if let Some(note) = &c.note {
+            out.push_str(&format!(" ({note})"));
+        }
+        out.push('\n');
+    }
+
+    if let Some(message) = &cp.progress.last_message {
+        out.push_str("\nPrevious Agent's Last Words:\n");
+        for line in message.lines() {
+            out.push_str(&format!("> {line}\n"));
+        }
+    }
+
+    out.push_str(&format!(
+        "\nAlready Modified/Untracked Files: {}\n\
+        Diff Stat:\n{}\n\
+        CRITICAL CONTINUATION RULE: Inspect the existing Git diff and files in this worktree first. \
+        Do NOT redo completed work or discard existing partial changes. Continue only the remaining \
+        unfinished work, then run the tests and check every acceptance criterion yourself.\n",
+        if files.is_empty() {
+            "none".to_string()
+        } else {
+            files.join(", ")
+        },
+        cp.diff_stat,
+    ));
+    out
 }
 
 #[cfg(test)]

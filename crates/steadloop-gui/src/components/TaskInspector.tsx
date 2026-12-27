@@ -1482,6 +1482,28 @@ export function TaskInspector({
                     <strong>Remaining:</strong> {cp.remaining_work}
                   </div>
 
+                  {(cp.progress?.last_test_results ?? []).map((run) => (
+                    <div key={run.command} style={{ fontSize: 12.5, marginTop: 6 }}>
+                      <strong>Tests {run.outcome}:</strong>{" "}
+                      <span className="mono">{run.command}</span> ({run.summary})
+                      {run.edited_since && " · files edited since"}
+                    </div>
+                  ))}
+                  {(cp.progress?.criteria ?? []).map((c, idx) => (
+                    <div key={idx} style={{ fontSize: 12.5, marginTop: 6 }}>
+                      <strong>
+                        {c.state === "met"
+                          ? "Reported met"
+                          : c.state === "not_met"
+                            ? "Reported not met"
+                            : "Not reported"}
+                        :
+                      </strong>{" "}
+                      {c.criterion}
+                      {c.note && ` (${c.note})`}
+                    </div>
+                  ))}
+
                   {cp.diff_stat && (
                     <pre
                       className="mono"

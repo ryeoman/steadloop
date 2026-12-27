@@ -1,7 +1,10 @@
 use crate::failure::{ReportedError, as_status};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use steadloop_core::{AgentEventKind, OutputStream, SessionPhase, UsageMetadata, truncate_utf8};
+use steadloop_core::{
+    AgentEventKind, OutputStream, SessionPhase, TestSummary, UsageMetadata, parse_test_output,
+    truncate_utf8,
+};
 
 const MAX_TOOL_PAYLOAD_BYTES: usize = 4000;
 
@@ -41,6 +44,21 @@ fn summarize_value(val: &Value) -> String {
             truncate_utf8(&val.to_string(), 240)
         }
         _ => truncate_utf8(&val.to_string(), 240),
+    }
+}
+
+/// Finds test totals in a tool's full output: a string, or text blocks as Claude may send it.
+fn test_results_in(output: Option<&Value>) -> Option<TestSummary> {
+    match output? {
+        Value::String(s) => parse_test_output(s),
+        Value::Array(blocks) => {
+            let text: Vec<&str> = blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect();
+            parse_test_output(&text.join("\n"))
+        }
+        _ => None,
     }
 }
 
@@ -427,6 +445,7 @@ impl ClaudeStreamParser {
                     ok,
                     output_summary,
                     duration_ms: None,
+                    test_results: test_results_in(block.get("content")),
                 });
             }
         }
@@ -610,6 +629,7 @@ impl AgyStreamParser {
                     .get("duration_seconds")
                     .and_then(|v| v.as_f64())
                     .map(|s| (s * 1000.0) as u64),
+                test_results: test_results_in(info.get("output")),
             });
         }
         out
@@ -795,18 +815,18 @@ impl AgyStreamParser {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                     && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
-                let output_summary = val
+                let output = val
                     .get("output")
                     .or_else(|| val.get("content"))
-                    .or_else(|| val.get("result"))
-                    .map(summarize_value)
-                    .unwrap_or_default();
+                    .or_else(|| val.get("result"));
+                let output_summary = output.map(summarize_value).unwrap_or_default();
                 vec![AgentEventKind::ToolCallFinished {
                     call_id,
                     tool_name,
                     ok,
                     output_summary,
                     duration_ms: val.get("duration_ms").and_then(|v| v.as_u64()),
+                    test_results: test_results_in(output),
                 }]
             }
             "result" => {
@@ -939,6 +959,7 @@ impl CodexStreamParser {
                             ok: exit_code == 0,
                             output_summary: truncate_utf8(out, 300),
                             duration_ms: None,
+                            test_results: parse_test_output(out),
                         }]
                     }
                     "agent_message" => {
@@ -1197,5 +1218,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn every_parser_reads_test_totals_past_the_summary_cut() {
+        let log = format!(
+            "{}\ntest result: FAILED. 3 passed; 1 failed; 0 ignored",
+            "test some::long_test_name ... ok\n".repeat(40)
+        );
+        let json = serde_json::to_string(&log).unwrap();
+        let claude = |content: &str| {
+            format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t","is_error":true,"content":{content}}}]}}}}"#
+            )
+        };
+        let agy = format!(
+            r#"{{"event":"step_update","step_update":{{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"output":{json}}}}}}}"#
+        );
+        let agy_flat = format!(r#"{{"type":"tool_result","call_id":"c","output":{json}}}"#);
+        let codex = format!(
+            r#"{{"type":"item.completed","item":{{"id":"i","type":"command_execution","exit_code":101,"aggregated_output":{json}}}}}"#
+        );
+        for events in [
+            ClaudeStreamParser::default().parse_line(&claude(&json)),
+            ClaudeStreamParser::default()
+                .parse_line(&claude(&format!(r#"[{{"type":"text","text":{json}}}]"#))),
+            AgyStreamParser::default().parse_line(&agy),
+            AgyStreamParser::default().parse_line(&agy_flat),
+            CodexStreamParser::default().parse_line(&codex),
+        ] {
+            let Some(AgentEventKind::ToolCallFinished {
+                test_results: Some(t),
+                output_summary,
+                ..
+            }) = events.last()
+            else {
+                panic!("no test results in {events:?}");
+            };
+            assert_eq!((t.passed, t.failed), (3, 1));
+            assert!(!output_summary.contains("test result"));
+        }
     }
 }

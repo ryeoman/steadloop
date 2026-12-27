@@ -123,6 +123,7 @@ export type AgentEventKind =
       ok: boolean;
       output_summary: string;
       duration_ms: number | null;
+      test_results?: TestSummary;
     }
   | {
       type: "usage_updated";
@@ -203,6 +204,37 @@ export interface TaskRecord {
   cooldown_retry_count?: number;
 }
 
+export interface TestSummary {
+  passed: number;
+  failed: number;
+  summary: string;
+}
+
+export interface TestRun {
+  command: string;
+  outcome: "passed" | "failed" | "unknown";
+  counts: TestSummary | null;
+  summary: string;
+  provider: string;
+  attempt_number: number;
+  edited_since: boolean;
+}
+
+export interface CriterionProgress {
+  criterion: string;
+  state: "met" | "not_met" | "unreported";
+  note: string | null;
+  reported_by: string | null;
+  attempt_number: number | null;
+}
+
+export interface CheckpointProgress {
+  completed_steps: string[];
+  last_test_results: TestRun[];
+  criteria: CriterionProgress[];
+  last_message: string | null;
+}
+
 export interface Checkpoint {
   id: string;
   task_id: string;
@@ -220,6 +252,7 @@ export interface Checkpoint {
   remaining_work: string;
   failure_kind: string | null;
   error_summary: string | null;
+  progress?: CheckpointProgress;
   created_at: string;
 }
 
