@@ -18,6 +18,22 @@ pub enum AgentRole {
     Integrator,
 }
 
+impl AgentRole {
+    /// Whether a successful run is expected to leave file changes in the worktree.
+    /// The other roles can deliver their result as text.
+    pub fn expects_file_changes(&self) -> bool {
+        match self {
+            AgentRole::Coder | AgentRole::Debugger | AgentRole::Tester | AgentRole::Integrator => {
+                true
+            }
+            AgentRole::Planner
+            | AgentRole::Architect
+            | AgentRole::Reviewer
+            | AgentRole::Researcher => false,
+        }
+    }
+}
+
 impl fmt::Display for AgentRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = serde_json::to_value(self)
@@ -184,6 +200,7 @@ pub enum BlockedReason {
     MaxHandoffsReached,
     MissingWorktree,
     ManualPause,
+    NoChanges,
 }
 
 impl BlockedReason {
@@ -204,6 +221,7 @@ impl BlockedReason {
             BlockedReason::MaxHandoffsReached => "max_handoffs_reached",
             BlockedReason::MissingWorktree => "missing_worktree",
             BlockedReason::ManualPause => "manual_pause",
+            BlockedReason::NoChanges => "no_changes",
         }
     }
 }
@@ -798,6 +816,7 @@ mod tests {
             BlockedReason::MaxHandoffsReached,
             BlockedReason::MissingWorktree,
             BlockedReason::ManualPause,
+            BlockedReason::NoChanges,
         ] {
             assert!(!r.is_auto_resumable());
         }

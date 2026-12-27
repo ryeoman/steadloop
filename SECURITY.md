@@ -7,7 +7,7 @@ Steadloop is designed to run locally on a developer's workstation with strict is
 - **Loopback-only API**: `steadloopd` binds exclusively to `127.0.0.1` (default port `47821`) and requires a randomly generated bearer token stored at `~/.steadloop/auth.token` with `0600` permissions.
 - **Subscription-only billing guard**: When `billing.allow_api_fallback = false` (the default), Steadloop strips pay-per-token API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) from child provider environments so subscription quotas cannot silently fall back to paid API billing.
 - **Recursion protection**: Delegated provider executions receive an incremented `STEADLOOP_DELEGATION_DEPTH` and an empty MCP config so worker agents cannot recursively invoke Steadloop beyond `max_delegation_depth`.
-- **Workspace & permission safety**: Every task runs in an isolated Git worktree (`steadloop/<task-id>`). Steadloop never auto-merges unreviewed changes into the base branch and never enables `--dangerously-skip-permissions` by default.
+- **Workspace & permission safety**: Every task runs in an isolated Git worktree (`steadloop/<task-id>`). Steadloop never auto-merges unreviewed changes into the base branch and never enables `--dangerously-skip-permissions` by default. Unattended runs may edit files only: Claude Code gets `--permission-mode acceptEdits`, Codex gets `--sandbox workspace-write` and Antigravity gets `--mode accept-edits`. Permission rules in your own CLI settings still apply on top.
 - **Credential hygiene**: Secrets and tokens are never stored in SQLite.
 
 ## Supported Versions

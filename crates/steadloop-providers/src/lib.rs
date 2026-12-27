@@ -339,6 +339,32 @@ impl Default for ClaudeCodeAdapter {
     }
 }
 
+impl ClaudeCodeAdapter {
+    fn build_command(&self, req: &ExecutionRequest, mcp_config: &Path) -> Command {
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&req.worktree_path)
+            .arg("-p")
+            .arg(&req.prompt)
+            // `-p` denies anything that would prompt, including edits. `acceptEdits` approves
+            // edits inside the working directory only; other shell commands stay denied unless
+            // the user's own permission rules allow them.
+            .arg("--permission-mode")
+            .arg("acceptEdits")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--include-partial-messages")
+            .arg("--mcp-config")
+            .arg(mcp_config)
+            .arg("--strict-mcp-config");
+        if let Some(ref model) = req.model {
+            cmd.arg("--model").arg(model);
+        }
+        apply_billing_and_recursion_env(&mut cmd, req);
+        cmd
+    }
+}
+
 #[async_trait]
 impl AgentProvider for ClaudeCodeAdapter {
     fn id(&self) -> ProviderId {
@@ -404,21 +430,7 @@ impl AgentProvider for ClaudeCodeAdapter {
             std::env::temp_dir().join(format!("steadloop-empty-mcp-{}.json", req.execution_id));
         let _ = std::fs::write(&empty_mcp, r#"{"mcpServers":{}}"#);
 
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&req.worktree_path)
-            .arg("-p")
-            .arg(&req.prompt)
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--include-partial-messages")
-            .arg("--mcp-config")
-            .arg(&empty_mcp)
-            .arg("--strict-mcp-config");
-        if let Some(ref model) = req.model {
-            cmd.arg("--model").arg(model);
-        }
-        apply_billing_and_recursion_env(&mut cmd, &req);
+        let cmd = self.build_command(&req, &empty_mcp);
 
         let parser = Arc::new(Mutex::new(ClaudeStreamParser::default()));
         let parser_out = parser.clone();
@@ -528,6 +540,29 @@ impl Default for AntigravityAdapter {
     }
 }
 
+impl AntigravityAdapter {
+    fn build_command(&self, req: &ExecutionRequest) -> Command {
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&req.worktree_path)
+            .arg("-p")
+            .arg(&req.prompt)
+            // Approves file edits inside the workspace only. Set explicitly because the default
+            // mode depends on the account, the OS and the user's `agentMode` setting.
+            .arg("--mode")
+            .arg("accept-edits")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--disable-slash-commands")
+            .arg("--effort")
+            .arg(req.effort.as_str());
+        if let Some(ref model) = req.model {
+            cmd.arg("--model").arg(model);
+        }
+        apply_billing_and_recursion_env(&mut cmd, req);
+        cmd
+    }
+}
+
 #[async_trait]
 impl AgentProvider for AntigravityAdapter {
     fn id(&self) -> ProviderId {
@@ -580,19 +615,7 @@ impl AgentProvider for AntigravityAdapter {
         check_recursion_guard(&req)?;
         let started = Instant::now();
 
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&req.worktree_path)
-            .arg("-p")
-            .arg(&req.prompt)
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--disable-slash-commands")
-            .arg("--effort")
-            .arg(req.effort.as_str());
-        if let Some(ref model) = req.model {
-            cmd.arg("--model").arg(model);
-        }
-        apply_billing_and_recursion_env(&mut cmd, &req);
+        let cmd = self.build_command(&req);
 
         let parser = Arc::new(Mutex::new(AgyStreamParser::default()));
         let parser_out = parser.clone();
@@ -701,6 +724,22 @@ impl Default for CodexAdapter {
     }
 }
 
+impl CodexAdapter {
+    fn build_command(&self, req: &ExecutionRequest) -> Command {
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&req.worktree_path)
+            .arg("exec")
+            .arg("--json")
+            // `codex exec` is read-only by default. `workspace-write` limits writes to the
+            // working directory and temp directories.
+            .arg("--sandbox")
+            .arg("workspace-write")
+            .arg(&req.prompt);
+        apply_billing_and_recursion_env(&mut cmd, req);
+        cmd
+    }
+}
+
 #[async_trait]
 impl AgentProvider for CodexAdapter {
     fn id(&self) -> ProviderId {
@@ -750,12 +789,7 @@ impl AgentProvider for CodexAdapter {
         check_recursion_guard(&req)?;
         let started = Instant::now();
 
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&req.worktree_path)
-            .arg("exec")
-            .arg("--json")
-            .arg(&req.prompt);
-        apply_billing_and_recursion_env(&mut cmd, &req);
+        let cmd = self.build_command(&req);
 
         let parser = Arc::new(Mutex::new(CodexStreamParser::default()));
         let parser_out = parser.clone();
@@ -960,7 +994,10 @@ impl AgentProvider for MockProvider {
                 .pop_front()
                 .unwrap_or(MockBehavior::Succeed {
                     output: "mock ok".to_string(),
-                    files_to_write: vec![],
+                    files_to_write: vec![(
+                        "mock-output.txt".to_string(),
+                        format!("{}\n", req.execution_id),
+                    )],
                 });
 
         let write_files = |files: &[(String, String)], base: &Path| -> Vec<PathBuf> {
@@ -1177,6 +1214,69 @@ mod tests {
         assert_eq!(models[0].id, "gemini-4-neon-high");
         assert_eq!(models[0].display_name, "Gemini Neon (High)");
         assert_eq!(models[1].id, "gemini-helium-medium");
+    }
+
+    fn test_request() -> ExecutionRequest {
+        ExecutionRequest {
+            task_id: TaskId::new(),
+            execution_id: ExecutionId::new(),
+            role: AgentRole::Coder,
+            model: None,
+            effort: EffortLevel::Medium,
+            prompt: "Task: edit a file".to_string(),
+            worktree_path: PathBuf::from("/repo/.steadloop/worktrees/t1"),
+            timeout: Duration::from_secs(1),
+            billing_policy: BillingPolicy::default(),
+            delegation_depth: 0,
+            max_delegation_depth: 1,
+            cancel_grace_secs: 1,
+            log_path: None,
+            event_tx: None,
+        }
+    }
+
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn adapters_grant_edits_scoped_to_the_worktree() {
+        let req = test_request();
+        let cases = [
+            (
+                ClaudeCodeAdapter::default().build_command(&req, Path::new("/tmp/mcp.json")),
+                ["--permission-mode", "acceptEdits"],
+            ),
+            (
+                AntigravityAdapter::default().build_command(&req),
+                ["--mode", "accept-edits"],
+            ),
+            (
+                CodexAdapter::default().build_command(&req),
+                ["--sandbox", "workspace-write"],
+            ),
+        ];
+        for (cmd, expected) in cases {
+            let args = args_of(&cmd);
+            assert!(
+                args.windows(2).any(|w| w == expected),
+                "missing {expected:?} in {args:?}"
+            );
+            assert!(args.contains(&req.prompt));
+            assert_eq!(
+                cmd.as_std().get_current_dir(),
+                Some(req.worktree_path.as_path())
+            );
+            for forbidden in ["dangerously", "bypass", "danger-full-access", "--add-dir"] {
+                assert!(
+                    !args.iter().any(|a| a.contains(forbidden)),
+                    "{forbidden} must never be passed: {args:?}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -118,6 +118,8 @@ function blockedReasonLabel(reason: BlockedReason): string {
       return "Max handoffs";
     case "missing_worktree":
       return "Missing worktree";
+    case "no_changes":
+      return "No changes";
     case "manual_pause":
       return "Paused";
   }

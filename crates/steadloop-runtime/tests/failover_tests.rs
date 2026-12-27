@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use steadloop_core::{
-    AgentEventKind, AgentRole, EffortLevel, ExecutionStatus, FailureKind, ProviderId,
+    AgentEventKind, AgentRole, BlockedReason, EffortLevel, ExecutionStatus, FailureKind, ProviderId,
     ProviderState, RoutingPolicy, SteadloopConfig, SteadloopError, TaskComplexity, TaskSpec,
     TaskState,
 };
@@ -421,4 +421,66 @@ async fn session_events_persist_across_failover_and_redact_secrets() {
     assert_eq!(execs[1].status, ExecutionStatus::Succeeded);
     assert!(execs[1].provider_session_id.is_some());
     assert!(execs[1].finished_at.is_some());
+}
+
+fn no_op() -> MockBehavior {
+    MockBehavior::Succeed {
+        output: "I was not allowed to edit files.".into(),
+        files_to_write: vec![],
+    }
+}
+
+#[tokio::test]
+async fn clean_exit_without_changes_blocks_instead_of_review() {
+    let home = TempDir::new().unwrap();
+    let repo = init_git_repo();
+    let claude = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+    claude.push_behavior(no_op());
+    let engine = setup_engine(&home, vec![claude.clone()]);
+    engine.refresh_provider_health().await.unwrap();
+
+    let t = engine
+        .submit_task(&make_spec(&repo, RoutingPolicy::Balanced, None))
+        .unwrap();
+    let blocked = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(blocked.state, TaskState::Blocked);
+    assert_eq!(blocked.blocked_reason, Some(BlockedReason::NoChanges));
+    assert!(
+        blocked
+            .last_error
+            .unwrap()
+            .contains("without changing any files")
+    );
+
+    // The next attempt edits a file (mock default), so the task reaches review normally.
+    engine.resume_task(&t.id).unwrap();
+    let done = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    assert_eq!(done.last_error, None);
+
+    // A follow-up that changes nothing keeps the earlier work reviewable, but says so.
+    engine
+        .request_changes(&t.id, "please also add docs")
+        .unwrap();
+    claude.push_behavior(no_op());
+    let noop = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(noop.state, TaskState::ReviewRequired);
+    assert!(noop.last_error.unwrap().contains("earlier attempts"));
+}
+
+#[tokio::test]
+async fn text_only_roles_reach_review_without_changes() {
+    let home = TempDir::new().unwrap();
+    let repo = init_git_repo();
+    let claude = Arc::new(MockProvider::new(ProviderId::ClaudeCode));
+    claude.push_behavior(no_op());
+    let engine = setup_engine(&home, vec![claude]);
+    engine.refresh_provider_health().await.unwrap();
+
+    let mut spec = make_spec(&repo, RoutingPolicy::Balanced, None);
+    spec.role = AgentRole::Reviewer;
+    let t = engine.submit_task(&spec).unwrap();
+    let done = engine.run_task_to_settlement(&t.id).await.unwrap();
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    assert_eq!(done.last_error, None);
 }

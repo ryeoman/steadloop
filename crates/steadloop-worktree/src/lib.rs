@@ -160,6 +160,50 @@ impl WorktreeManager {
         })
     }
 
+    /// Identifies the worktree's current content: its HEAD commit plus a tree hash that covers
+    /// uncommitted and untracked (but not ignored) files. Comparing two values tells whether
+    /// anything changed in between. Uses a temporary index, so the real one is left alone.
+    pub fn content_fingerprint(&self, worktree_path: &Path) -> Result<String> {
+        let head = run_git(worktree_path, &["rev-parse", "HEAD"])?;
+        let index = run_git(
+            worktree_path,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )?;
+        let index = PathBuf::from(index.trim_end_matches('\n'));
+        let temp_index = index.with_file_name("steadloop-fingerprint-index");
+        if index.exists() {
+            // Starting from the real index lets git skip hashing files that did not change.
+            std::fs::copy(&index, &temp_index)?;
+        }
+        let env = [("GIT_INDEX_FILE", temp_index.as_path())];
+        let tree = run_git_env(worktree_path, &["add", "-A"], &env)
+            .and_then(|_| run_git_env(worktree_path, &["write-tree"], &env));
+        let _ = std::fs::remove_file(&temp_index);
+        Ok(format!("{}:{}", head.trim(), tree?.trim()))
+    }
+
+    /// Whether the task has anything to review: uncommitted changes, or commits that are not on
+    /// the base branch.
+    pub fn has_task_changes(
+        &self,
+        repo_path: &Path,
+        worktree_path: &Path,
+        base_branch: Option<&str>,
+    ) -> Result<bool> {
+        if !run_git(worktree_path, &["status", "--porcelain"])?
+            .trim()
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        let base = resolve_base_branch(repo_path, base_branch)?;
+        // Resolve in the main repo, because "HEAD" means something else in the worktree.
+        let base_sha = run_git(repo_path, &["rev-parse", &base])?;
+        let range = format!("{}..HEAD", base_sha.trim());
+        let ahead = run_git(worktree_path, &["rev-list", "--count", &range])?;
+        Ok(ahead.trim() != "0")
+    }
+
     pub fn remove_worktree(&self, repo_path: &Path, worktree_path: &Path) -> Result<()> {
         if worktree_path.exists() {
             let wt_str = worktree_path.to_string_lossy().to_string();
@@ -613,9 +657,14 @@ fn resolve_base_branch(repo_path: &Path, base_branch: Option<&str>) -> Result<St
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
+    run_git_env(cwd, args, &[])
+}
+
+fn run_git_env(cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(cwd)
         .args(args)
+        .envs(envs.iter().copied())
         .output()
         .map_err(|e| SteadloopError::Worktree(format!("failed to run git {:?}: {e}", args)))?;
 
@@ -675,6 +724,50 @@ mod tests {
         assert!(diff.full_diff.len() > 4000);
         assert!(diff.full_diff.contains("+++ b/part1.txt"));
         assert!(diff.full_diff.contains("+hello"));
+    }
+
+    #[test]
+    fn detects_run_and_task_changes() {
+        let repo = init_repo();
+        std::fs::write(repo.path().join(".gitignore"), "ignored/\n").unwrap();
+        run_git(repo.path(), &["add", "-A"]).unwrap();
+        run_git(repo.path(), &["commit", "-m", "ignore"]).unwrap();
+        let mgr = WorktreeManager::new();
+        let wt = mgr
+            .ensure_task_worktree(repo.path(), &TaskId::new(), Some("main"))
+            .unwrap()
+            .worktree_path;
+        let has_changes = || {
+            mgr.has_task_changes(repo.path(), &wt, Some("main"))
+                .unwrap()
+        };
+        let fingerprint = || mgr.content_fingerprint(&wt).unwrap();
+
+        let clean = fingerprint();
+        assert_eq!(clean, fingerprint());
+        assert!(!has_changes());
+
+        std::fs::create_dir(wt.join("ignored")).unwrap();
+        std::fs::write(wt.join("ignored/x"), "x").unwrap();
+        assert_eq!(clean, fingerprint());
+        assert!(!has_changes());
+
+        std::fs::write(wt.join("new.txt"), "one\n").unwrap();
+        let first = fingerprint();
+        assert_ne!(clean, first);
+        assert!(has_changes());
+        let status = run_git(&wt, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status.trim(), "?? new.txt", "real index must be untouched");
+
+        // Same list of changed files, different content.
+        std::fs::write(wt.join("new.txt"), "two\n").unwrap();
+        let second = fingerprint();
+        assert_ne!(first, second);
+
+        run_git(&wt, &["add", "-A"]).unwrap();
+        run_git(&wt, &["commit", "-m", "agent commit"]).unwrap();
+        assert_ne!(second, fingerprint());
+        assert!(has_changes(), "committed work still needs review");
     }
 
     #[test]

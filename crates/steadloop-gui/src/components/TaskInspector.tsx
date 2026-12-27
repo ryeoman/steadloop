@@ -62,6 +62,8 @@ function formatBlockedReason(reason: BlockedReason): string {
       return "Max handoffs reached";
     case "missing_worktree":
       return "Missing worktree";
+    case "no_changes":
+      return "No files changed";
   }
 }
 
