@@ -1,0 +1,7 @@
+name = "GitHub Copilot"
+command = "copilot"
+args = ["--acp"]
+billing = "subscription"
+# "allow" lets the agent run any command on this computer. Steadloop has no sandbox to limit it.
+shell_commands = "deny"
+resume = "copilot --resume {session_id}"

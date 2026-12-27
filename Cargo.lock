@@ -3607,6 +3607,7 @@ dependencies = [
  "serde_json",
  "steadloop-core",
  "tokio",
+ "toml 0.8.23",
  "uuid",
 ]
 

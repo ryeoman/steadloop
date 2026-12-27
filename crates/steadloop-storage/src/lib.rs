@@ -1064,6 +1064,16 @@ impl Storage {
         .map_err(|e| SteadloopError::Storage(e.to_string()))
     }
 
+    pub fn delete_provider_health(&self, provider: &ProviderId) -> Result<()> {
+        self.lock()?
+            .execute(
+                "DELETE FROM provider_health WHERE provider = ?1",
+                params![serde_json::to_string(provider).unwrap()],
+            )
+            .map_err(|e| SteadloopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn list_provider_health(&self) -> Result<Vec<ProviderHealthRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn

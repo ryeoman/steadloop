@@ -138,6 +138,11 @@ steadloop providers disable claude_code
 steadloop providers enable claude_code
 steadloop executions list --task <task-id>
 
+# Added agents
+steadloop agents list
+steadloop agents add opencode
+steadloop agents check opencode
+
 # Projects
 steadloop project add my-app /path/to/repo --default-branch main
 steadloop project list
@@ -164,6 +169,40 @@ steadloop project remove my-app
 | **Only Claude active** | Routes all roles to Claude without failing or needing config changes |
 | **Only Antigravity active** | Routes all roles to Antigravity without depending on Claude |
 | **Neither available temporarily** | Persists tasks & partial diffs in SQLite (`BLOCKED`), then resumes when a provider recovers |
+
+---
+
+## Adding Another Agent
+
+Claude Code, Antigravity and Codex are built in. Any other agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) can be added with a settings file.
+
+There are ready-made files for OpenCode, GitHub Copilot and Gemini CLI. Install the agent and sign in to it first, then:
+
+```bash
+steadloop agents add opencode     # writes ~/.steadloop/agents/opencode.toml
+steadloop agents check opencode   # starts it and checks the sign-in, without using quota
+steadloop daemon stop && steadloop daemon start
+```
+
+For any other agent, write `~/.steadloop/agents/<id>.toml` yourself. The file name is the agent's id.
+
+| Setting | Meaning |
+| :--- | :--- |
+| `name` | The agent's name. Required. |
+| `command`, `args` | The program that speaks ACP: a name on `PATH`, or a full path. `command` is required. |
+| `billing` | `"subscription"` or `"api"`. Required. An `"api"` agent stays off unless `billing.allow_api_fallback` is on. |
+| `shell_commands` | `"deny"` (default) or `"allow"`. With `"deny"`, the agent can't run tests. |
+| `resume` | The command that continues a session by hand. Must contain `{session_id}`. |
+| `silence_limit_secs` | How long the agent may make no progress while no tool is running, before the task moves to another agent. Default 180. |
+| `[env]` | Extra environment variables for the agent. |
+
+To pick models, add a `[models.<id>]` section to `~/.steadloop/config.toml`. The values must be ones that the agent offers.
+
+- **Order**: added agents are used after the built-in ones, in alphabetical order.
+- **Mistakes**: a file with a mistake is skipped. `steadloop agents list` says why.
+- **Safety**: Steadloop approves edits inside the task's worktree and refuses the rest. It can only do that when the agent asks. An agent that does not ask can do anything that your account can, so check how it handles permissions before you add it. Even with an agent that asks, `shell_commands = "allow"` lets it run any command.
+- **Billing**: Steadloop removes environment variables that end in `_API_KEY`, but can't see how the agent's own login is billed.
+- **Usage limits**: some agents retry silently at a limit instead of reporting it. Steadloop then moves the task on after `silence_limit_secs`, without knowing when the limit resets.
 
 ---
 
