@@ -1057,8 +1057,11 @@ impl ApiClient {
     }
 
     pub async fn check_update(&self, force: bool) -> Result<UpdateInfo> {
-        self.get_json(&format!("/updates/check?force={force}"))
-            .await
+        let mut info: UpdateInfo = self
+            .get_json(&format!("/updates/check?force={force}"))
+            .await?;
+        updates::rebase_on_running_program(&mut info);
+        Ok(info)
     }
 
     pub async fn approve_task(&self, id: &str) -> Result<TaskRecord> {
