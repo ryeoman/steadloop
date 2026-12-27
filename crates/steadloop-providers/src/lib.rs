@@ -1,3 +1,5 @@
+pub mod acp;
+mod acp_permissions;
 pub mod failure;
 pub mod project_command;
 pub mod shell_path;

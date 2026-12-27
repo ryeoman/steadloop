@@ -1,0 +1,6 @@
+name = "Gemini CLI"
+command = "gemini"
+args = ["--acp"]
+billing = "subscription"
+# "allow" lets the agent run any command on this computer. Steadloop has no sandbox to limit it.
+shell_commands = "deny"

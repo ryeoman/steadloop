@@ -463,6 +463,18 @@ async fn list_executions(
         .map_err(err_str)
 }
 
+/// The command that continues a session of an agent that the user added with a file.
+#[tauri::command]
+async fn get_added_agent_resume_command(
+    provider: String,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    let cfg = SteadloopConfig::load_or_default().map_err(err_str)?;
+    Ok(steadloop_core::AgentFiles::load(&cfg.home_dir)
+        .get(&steadloop_core::ProviderId::parse(&provider))
+        .and_then(|agent| agent.resume_command(&session_id)))
+}
+
 #[tauri::command]
 async fn check_for_updates(state: State<'_, GuiState>, force: bool) -> Result<UpdateInfo, String> {
     if let Ok(info) = state.client().await.check_update(force).await {
@@ -569,6 +581,7 @@ pub fn run() {
             enable_provider,
             disable_provider,
             list_executions,
+            get_added_agent_resume_command,
             check_for_updates,
             open_external_url,
             get_stream_status,
