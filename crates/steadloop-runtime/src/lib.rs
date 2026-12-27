@@ -598,8 +598,26 @@ impl RuntimeEngine {
             .worktree_path
             .as_ref()
             .ok_or_else(|| SteadloopError::Worktree(format!("task {} has no worktree_path", id)))?;
-        self.worktrees
-            .integration_check(&task.repo_path, wt, task.base_branch.as_deref())
+        let mut check =
+            self.worktrees
+                .integration_check(&task.repo_path, wt, task.base_branch.as_deref())?;
+        if self.worktrees.has_unmerged_start(
+            &task.repo_path,
+            &task.id,
+            task.base_branch.as_deref(),
+        )? {
+            let titles: Vec<String> = self
+                .dependencies_in_same_repo(&task)?
+                .into_iter()
+                .map(|d| format!("'{}'", d.title))
+                .collect();
+            check.warnings.push(format!(
+                "Merging this also merges work it was built on that is not in {} yet, from {}.",
+                check.base_branch,
+                titles.join(", ")
+            ));
+        }
+        Ok(check)
     }
 
     pub fn integrate_task(
@@ -1246,6 +1264,20 @@ impl RuntimeEngine {
         Ok(Some(run))
     }
 
+    /// The tasks whose work this one starts from.
+    fn dependencies_in_same_repo(&self, task: &TaskRecord) -> Result<Vec<TaskRecord>> {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let repo = real(&task.repo_path);
+        let mut found = Vec::new();
+        for id in &task.depends_on {
+            let dep = self.storage.get_task(id)?;
+            if real(&dep.repo_path) == repo {
+                found.push(dep);
+            }
+        }
+        Ok(found)
+    }
+
     pub async fn dispatch_ready_dependents(self: &Arc<Self>, completed_id: &TaskId) -> Result<()> {
         let dependents = self.storage.list_dependent_tasks(completed_id)?;
         for dep in dependents {
@@ -1411,9 +1443,31 @@ impl RuntimeEngine {
                 );
             }
 
+            let dependencies = self.dependencies_in_same_repo(&task)?;
+            let dependency_ids: Vec<TaskId> = dependencies.iter().map(|d| d.id.clone()).collect();
             let (wt_info, wt_is_new) = {
                 let _wt_guard = self.worktree_lock.lock().await;
                 let existed = task.worktree_path.as_ref().is_some_and(|p| p.exists());
+                if !existed
+                    && let Err(e) = self.worktrees.prepare_start(
+                        &task.repo_path,
+                        &task.id,
+                        task.base_branch.as_deref(),
+                        &dependency_ids,
+                    )
+                {
+                    let SteadloopError::Conflict(msg) = e else {
+                        return Err(e);
+                    };
+                    return self.block_task_with_reason(
+                        task_id,
+                        BlockedReason::DependencyConflict,
+                        Some(&format!(
+                            "Can't start: {msg}. Merge the finished tasks into the base branch, \
+                             then resume this one."
+                        )),
+                    );
+                }
                 let info = self.worktrees.ensure_task_worktree(
                     &task.repo_path,
                     &task.id,
@@ -1505,7 +1559,7 @@ impl RuntimeEngine {
                 .as_ref()
                 .map(|c| c.changed_files.len())
                 .unwrap_or(0);
-            let prompt = build_prompt(&task, latest_cp.as_ref(), check_command);
+            let prompt = build_prompt(&task, &dependencies, latest_cp.as_ref(), check_command);
             let exec_id = ExecutionId::new();
             let started_at = Utc::now();
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -2879,6 +2933,7 @@ fn spawn_event_consumer(
 
 fn build_prompt(
     task: &TaskRecord,
+    dependencies: &[TaskRecord],
     checkpoint: Option<&Checkpoint>,
     check_command: Option<&str>,
 ) -> String {
@@ -2886,6 +2941,12 @@ fn build_prompt(
         "Task: {}\nRole: {}\n\nInstructions:\n{}\n",
         task.title, task.role, task.prompt
     );
+    if !dependencies.is_empty() {
+        prompt.push_str("\nBuilds On (finished tasks, whose work is already in this worktree):\n");
+        for dep in dependencies {
+            prompt.push_str(&format!("- {}\n", dep.title));
+        }
+    }
     if !task.acceptance_criteria.is_empty() {
         prompt.push_str("\nAcceptance Criteria:\n");
         for (i, c) in task.acceptance_criteria.iter().enumerate() {

@@ -44,7 +44,8 @@ export type BlockedReason =
   | "missing_worktree"
   | "manual_pause"
   | "no_changes"
-  | "setup_failed";
+  | "setup_failed"
+  | "dependency_conflict";
 
 export type ProviderState =
   | "AVAILABLE"

@@ -122,6 +122,8 @@ function blockedReasonLabel(reason: BlockedReason): string {
       return "No changes";
     case "setup_failed":
       return "Setup failed";
+    case "dependency_conflict":
+      return "Deps conflict";
     case "manual_pause":
       return "Paused";
   }

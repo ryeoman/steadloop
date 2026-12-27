@@ -202,6 +202,7 @@ pub enum BlockedReason {
     ManualPause,
     NoChanges,
     SetupFailed,
+    DependencyConflict,
 }
 
 impl BlockedReason {
@@ -224,6 +225,7 @@ impl BlockedReason {
             BlockedReason::ManualPause => "manual_pause",
             BlockedReason::NoChanges => "no_changes",
             BlockedReason::SetupFailed => "setup_failed",
+            BlockedReason::DependencyConflict => "dependency_conflict",
         }
     }
 }

@@ -66,7 +66,9 @@ function formatBlockedReason(reason: BlockedReason): string {
     case "no_changes":
       return "No files changed";
     case "setup_failed":
-      return "Setup command failed";
+      return "Setup failed";
+    case "dependency_conflict":
+      return "Dependencies conflict";
   }
 }
 

@@ -144,6 +144,15 @@ The reverse direction (**Antigravity -> Claude**) follows the exact same protoco
 
 ---
 
+### Dependent Tasks
+A task with `depends_on` waits until a person approved every task it depends on. Its worktree then starts from the base branch plus the work of those tasks in the same repository, merged or not, including uncommitted files. Their worktrees and branches are not changed. The starting commit is kept in `refs/steadloop/start/<task-id>` until the task's branch is deleted.
+
+- Work that is already in the base branch adds nothing.
+- If the work conflicts, the task is `BLOCKED` with `dependency_conflict` before an agent starts. Merge the finished tasks, then resume it.
+- Merging a dependent task also merges the unmerged work it was built on. The integration check warns about that.
+
+---
+
 ## 5. Daemon Crash & Restart Recovery
 
 If `steadloopd` is killed or the machine restarts while tasks are in flight:

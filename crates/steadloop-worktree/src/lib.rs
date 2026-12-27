@@ -86,10 +86,12 @@ impl WorktreeManager {
             std::fs::create_dir_all(parent)?;
         }
 
-        let target_ref = base_branch.unwrap_or("HEAD");
-        let base_sha = run_git(repo_path, &["rev-parse", target_ref])?
-            .trim()
-            .to_string();
+        let base_sha = match start_commit(repo_path, task_id.as_str()) {
+            Some(start) => start,
+            None => run_git(repo_path, &["rev-parse", base_branch.unwrap_or("HEAD")])?
+                .trim()
+                .to_string(),
+        };
 
         let branch_exists = Command::new("git")
             .current_dir(repo_path)
@@ -116,6 +118,101 @@ impl WorktreeManager {
     }
 
     /// Inspects a worktree without modifying or discarding any uncommitted or untracked changes.
+    /// Lets a new task start from the finished work of the tasks it depends on, whether or not a
+    /// person merged that work yet. Call it before the task's worktree exists. Fails with
+    /// [`SteadloopError::Conflict`] if the work doesn't fit together. The dependencies' own
+    /// worktrees and branches are left alone.
+    pub fn prepare_start(
+        &self,
+        repo_path: &Path,
+        task_id: &TaskId,
+        base_branch: Option<&str>,
+        dependencies: &[TaskId],
+    ) -> Result<()> {
+        if branch_exists(repo_path, &format!("steadloop/{task_id}")) {
+            return Ok(());
+        }
+        let start_ref = start_ref(task_id.as_str());
+        let base = run_git(repo_path, &["rev-parse", base_branch.unwrap_or("HEAD")])?
+            .trim()
+            .to_string();
+        let mut start = base.clone();
+        for dep in dependencies {
+            let Some(work) = self.finished_work(repo_path, dep)? else {
+                continue;
+            };
+            if is_ancestor(repo_path, &work, &start) {
+                continue;
+            }
+            let Some(tree) = merged_tree(repo_path, &start, &work)? else {
+                return Err(SteadloopError::Conflict(format!(
+                    "the work of task {dep} conflicts with {}",
+                    if start == base {
+                        "the base branch"
+                    } else {
+                        "the other tasks that this one depends on"
+                    }
+                )));
+            };
+            // The same changes may have been merged as other commits, or exported as a patch.
+            if tree == tree_of(repo_path, &start)? {
+                continue;
+            }
+            start = commit_tree(
+                repo_path,
+                &tree,
+                &[&start, &work],
+                &format!("Start from the work of Steadloop task {dep}"),
+            )?;
+        }
+        if start != base {
+            run_git(repo_path, &["update-ref", &start_ref, &start])?;
+        }
+        Ok(())
+    }
+
+    /// A commit with everything the task produced, including uncommitted and untracked files.
+    fn finished_work(&self, repo_path: &Path, task_id: &TaskId) -> Result<Option<String>> {
+        let worktree = task_worktree_path(repo_path, task_id);
+        if !worktree.exists() {
+            let branch = format!("steadloop/{task_id}");
+            return branch_exists(repo_path, &branch)
+                .then(|| run_git(repo_path, &["rev-parse", &branch]).map(|s| s.trim().to_string()))
+                .transpose();
+        }
+        let head = run_git(&worktree, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_string();
+        let tree = self.content_tree(&worktree)?;
+        if tree == tree_of(&worktree, &head)? {
+            return Ok(Some(head));
+        }
+        commit_tree(
+            &worktree,
+            &tree,
+            &[&head],
+            &format!("Work of Steadloop task {task_id}"),
+        )
+        .map(Some)
+    }
+
+    /// Whether the task started from other tasks' work that `base_branch` still lacks.
+    pub fn has_unmerged_start(
+        &self,
+        repo_path: &Path,
+        task_id: &TaskId,
+        base_branch: Option<&str>,
+    ) -> Result<bool> {
+        let Some(start) = start_commit(repo_path, task_id.as_str()) else {
+            return Ok(false);
+        };
+        let base = resolve_base_branch(repo_path, base_branch)?;
+        if is_ancestor(repo_path, &start, &base) {
+            return Ok(false);
+        }
+        Ok(merged_tree(repo_path, &base, &start)? != Some(tree_of(repo_path, &base)?))
+    }
+
     pub fn inspect_worktree(&self, worktree_path: &Path) -> Result<WorktreeSnapshot> {
         if !worktree_path.exists() {
             return Err(SteadloopError::Worktree(format!(
@@ -164,6 +261,14 @@ impl WorktreeManager {
     /// anything changed in between. Uses a temporary index, so the real one is left alone.
     pub fn content_fingerprint(&self, worktree_path: &Path) -> Result<String> {
         let head = run_git(worktree_path, &["rev-parse", "HEAD"])?;
+        Ok(format!(
+            "{}:{}",
+            head.trim(),
+            self.content_tree(worktree_path)?
+        ))
+    }
+
+    fn content_tree(&self, worktree_path: &Path) -> Result<String> {
         let index = run_git(
             worktree_path,
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
@@ -178,7 +283,7 @@ impl WorktreeManager {
         let tree = run_git_env(worktree_path, &["add", "-A"], &env)
             .and_then(|_| run_git_env(worktree_path, &["write-tree"], &env));
         let _ = std::fs::remove_file(&temp_index);
-        Ok(format!("{}:{}", head.trim(), tree?.trim()))
+        Ok(tree?.trim().to_string())
     }
 
     /// Whether the task has anything to review: uncommitted changes, or commits that are not on
@@ -195,9 +300,18 @@ impl WorktreeManager {
         {
             return Ok(true);
         }
-        let base = resolve_base_branch(repo_path, base_branch)?;
-        // Resolve in the main repo, because "HEAD" means something else in the worktree.
-        let base_sha = run_git(repo_path, &["rev-parse", &base])?;
+        // The work of the tasks that this one started from is not its own.
+        let own_start = worktree_path
+            .file_name()
+            .and_then(|id| start_commit(repo_path, &id.to_string_lossy()));
+        let base_sha = match own_start {
+            Some(start) => start,
+            None => {
+                let base = resolve_base_branch(repo_path, base_branch)?;
+                // Resolve in the main repo, because "HEAD" means something else in the worktree.
+                run_git(repo_path, &["rev-parse", &base])?
+            }
+        };
         let range = format!("{}..HEAD", base_sha.trim());
         let ahead = run_git(worktree_path, &["rev-list", "--count", &range])?;
         Ok(ahead.trim() != "0")
@@ -607,6 +721,8 @@ impl WorktreeManager {
                 .unwrap_or(false);
             if branch_exists {
                 run_git(repo_path, &["branch", "-D", branch])?;
+                let start_ref = start_ref(branch.trim_start_matches("steadloop/"));
+                run_git(repo_path, &["update-ref", "-d", &start_ref])?;
                 deleted_branch = true;
             }
         }
@@ -617,6 +733,79 @@ impl WorktreeManager {
             branch_name: branch_name.map(str::to_string),
         })
     }
+}
+
+fn task_worktree_path(repo_path: &Path, task_id: &TaskId) -> PathBuf {
+    repo_path
+        .join(".steadloop")
+        .join("worktrees")
+        .join(task_id.as_str())
+}
+
+/// Remembers where a task started, if that was other tasks' work and not its base branch.
+fn start_ref(task_id: &str) -> String {
+    format!("refs/steadloop/start/{task_id}")
+}
+
+fn start_commit(repo_path: &Path, task_id: &str) -> Option<String> {
+    run_git(
+        repo_path,
+        &["rev-parse", "--verify", "--quiet", &start_ref(task_id)],
+    )
+    .ok()
+    .map(|sha| sha.trim().to_string())
+}
+
+fn branch_exists(repo_path: &Path, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    run_git(repo_path, &["rev-parse", "--verify", "--quiet", &full]).is_ok()
+}
+
+fn is_ancestor(repo_path: &Path, commit: &str, of: &str) -> bool {
+    run_git(repo_path, &["merge-base", "--is-ancestor", commit, of]).is_ok()
+}
+
+fn tree_of(repo_path: &Path, commit: &str) -> Result<String> {
+    let tree = run_git(repo_path, &["rev-parse", &format!("{commit}^{{tree}}")])?;
+    Ok(tree.trim().to_string())
+}
+
+/// The tree that merging the two commits gives, or `None` if they conflict.
+fn merged_tree(repo_path: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
+    let out = Command::new("git")
+        .current_dir(repo_path)
+        .args(["merge-tree", "--write-tree", ours, theirs])
+        .output()
+        .map_err(|e| SteadloopError::Worktree(format!("failed to run git merge-tree: {e}")))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(SteadloopError::Worktree(format!(
+            "git merge-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
+fn commit_tree(cwd: &Path, tree: &str, parents: &[&str], message: &str) -> Result<String> {
+    let mut args = vec![
+        // Works without the user's name and email being set.
+        "-c",
+        "user.name=Steadloop",
+        "-c",
+        "user.email=steadloop@localhost",
+        "commit-tree",
+        "--no-gpg-sign",
+        tree,
+        "-m",
+        message,
+    ];
+    for parent in parents {
+        args.extend(["-p", parent]);
+    }
+    Ok(run_git(cwd, &args)?.trim().to_string())
 }
 
 fn resolve_base_branch(repo_path: &Path, base_branch: Option<&str>) -> Result<String> {
@@ -715,6 +904,73 @@ mod tests {
         assert!(diff.full_diff.len() > 4000);
         assert!(diff.full_diff.contains("+++ b/part1.txt"));
         assert!(diff.full_diff.contains("+hello"));
+    }
+
+    #[test]
+    fn a_dependent_task_starts_from_unmerged_work() {
+        let repo = init_repo();
+        let p = repo.path();
+        let mgr = WorktreeManager::new();
+        let (x, y, z) = (TaskId::new(), TaskId::new(), TaskId::new());
+        let start = |id: &TaskId, deps: &[TaskId]| {
+            mgr.prepare_start(p, id, Some("main"), deps)?;
+            mgr.ensure_task_worktree(p, id, Some("main"))
+                .map(|i| i.worktree_path)
+        };
+        let xw = start(&x, &[]).unwrap();
+        let yw = start(&y, &[]).unwrap();
+        std::fs::write(xw.join("x.txt"), "x\n").unwrap();
+        std::fs::write(yw.join("y.txt"), "y\n").unwrap();
+        run_git(&yw, &["add", "-A"]).unwrap();
+        run_git(&yw, &["commit", "-m", "y"]).unwrap();
+
+        let zw = start(&z, &[x.clone(), y.clone()]).unwrap();
+        assert!(zw.join("x.txt").exists() && zw.join("y.txt").exists());
+        let status = run_git(&xw, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status.trim(), "?? x.txt", "x must be left alone");
+        assert!(!mgr.has_task_changes(p, &zw, Some("main")).unwrap());
+        assert!(mgr.has_unmerged_start(p, &z, Some("main")).unwrap());
+        std::fs::write(zw.join("z.txt"), "z\n").unwrap();
+        assert!(mgr.has_task_changes(p, &zw, Some("main")).unwrap());
+
+        // Merging the dependencies afterwards, as new commits, doesn't get in the way.
+        for w in [&xw, &yw, &zw] {
+            mgr.integrate_worktree(
+                p,
+                w,
+                Some("main"),
+                IntegrationStrategy::MergeNoFf,
+                Some("work"),
+            )
+            .unwrap();
+        }
+        assert!(p.join("z.txt").exists());
+        assert!(!mgr.has_unmerged_start(p, &z, Some("main")).unwrap());
+
+        // Work that is already merged adds nothing.
+        let late = TaskId::new();
+        start(&late, std::slice::from_ref(&x)).unwrap();
+        assert_eq!(start_commit(p, late.as_str()), None);
+
+        mgr.cleanup_worktree(p, &zw, Some(&format!("steadloop/{z}")), true)
+            .unwrap();
+        assert_eq!(start_commit(p, z.as_str()), None);
+    }
+
+    #[test]
+    fn conflicting_dependencies_are_reported_before_a_worktree_exists() {
+        let repo = init_repo();
+        let p = repo.path();
+        let mgr = WorktreeManager::new();
+        let deps = [TaskId::new(), TaskId::new()];
+        for (i, dep) in deps.iter().enumerate() {
+            let info = mgr.ensure_task_worktree(p, dep, Some("main")).unwrap();
+            std::fs::write(info.worktree_path.join("README.md"), format!("{i}\n")).unwrap();
+        }
+        let id = TaskId::new();
+        let err = mgr.prepare_start(p, &id, Some("main"), &deps).unwrap_err();
+        assert!(matches!(err, SteadloopError::Conflict(_)), "{err}");
+        assert!(!task_worktree_path(p, &id).exists());
     }
 
     #[test]
