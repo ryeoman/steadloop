@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use steadloop_core::{
     AgentEvent, AgentEventKind, BlockedReason, Checkpoint, CheckpointId, ExecutionId,
-    ExecutionRecord, ExecutionStatus, FailureKind, LiveSessionSnapshot, ProjectRecord,
-    ProviderHealthRecord, ProviderId, ProviderState, Result, SessionPhase, SteadloopConfig,
-    SteadloopError, StreamPayload, SyncSnapshot, TaskConflictInfo, TaskId, TaskRecord, TaskSpec,
-    TaskState, UsageMetadata, redact_secrets, truncate_utf8,
+    ExecutionRecord, ExecutionStatus, FailureKind, IntegrationCheck, IntegrationResult,
+    IntegrationStrategy, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord, ProviderId,
+    ProviderState, Result, SessionPhase, SteadloopConfig, SteadloopError, StreamPayload,
+    SyncSnapshot, TaskConflictInfo, TaskId, TaskRecord, TaskSpec, TaskState, UsageMetadata,
+    WorktreeCleanupResult, redact_secrets, truncate_utf8,
 };
 use steadloop_providers::{AgentProvider, ExecutionRequest, ProviderStreamEvent};
 use steadloop_router::TaskRouter;
@@ -584,6 +585,134 @@ impl RuntimeEngine {
             .append_audit_log("task_approved", Some(id.as_str()), &updated.title)?;
         self.notify_scheduler();
         Ok(updated)
+    }
+
+    pub fn integration_check(&self, id: &TaskId) -> Result<IntegrationCheck> {
+        let task = self.storage.get_task(id)?;
+        let wt = task.worktree_path.as_ref().ok_or_else(|| {
+            SteadloopError::Worktree(format!("task {} has no worktree_path", id))
+        })?;
+        self.worktrees
+            .integration_check(&task.repo_path, wt, task.base_branch.as_deref())
+    }
+
+    pub fn integrate_task(
+        &self,
+        id: &TaskId,
+        strategy: IntegrationStrategy,
+        approve_on_success: bool,
+        commit_message: Option<&str>,
+    ) -> Result<IntegrationResult> {
+        let task = self.storage.get_task(id)?;
+        if !matches!(task.state, TaskState::ReviewRequired | TaskState::Completed) {
+            return Err(SteadloopError::Conflict(format!(
+                "cannot integrate task {} in state {}; must be REVIEW_REQUIRED or COMPLETED",
+                id, task.state
+            )));
+        }
+        let wt = task.worktree_path.as_ref().ok_or_else(|| {
+            SteadloopError::Worktree(format!("task {} has no worktree_path", id))
+        })?;
+
+        let pre_check_dirty = self
+            .worktrees
+            .integration_check(&task.repo_path, wt, task.base_branch.as_deref())
+            .map(|c| c.worktree_dirty)
+            .unwrap_or(false);
+
+        let mut result = self.worktrees.integrate_worktree(
+            &task.repo_path,
+            wt,
+            task.base_branch.as_deref(),
+            strategy,
+            commit_message,
+        )?;
+
+        if pre_check_dirty && result.merged {
+            self.publish_conflicts_updated();
+        }
+
+        self.storage.append_audit_log(
+            "task_integrated",
+            Some(id.as_str()),
+            &format!("{strategy:?}"),
+        )?;
+
+        if approve_on_success
+            && task.state == TaskState::ReviewRequired
+            && strategy != IntegrationStrategy::ExportPatch
+        {
+            self.approve_task(id)?;
+            result.approved = true;
+        }
+
+        Ok(result)
+    }
+
+    pub fn cleanup_task_worktree(
+        &self,
+        id: &TaskId,
+        delete_branch: bool,
+    ) -> Result<WorktreeCleanupResult> {
+        let task = self.storage.get_task(id)?;
+        if !task.state.is_terminal() {
+            return Err(SteadloopError::Conflict(format!(
+                "cannot cleanup worktree for task {} in non-terminal state {}",
+                id, task.state
+            )));
+        }
+
+        let expected_parent = task.repo_path.join(".steadloop").join("worktrees");
+        let fallback_wt = expected_parent.join(id.as_str());
+        let wt = task.worktree_path.as_deref().unwrap_or(&fallback_wt);
+
+        if wt.exists() {
+            let canon_parent = expected_parent.canonicalize().map_err(|e| {
+                SteadloopError::Worktree(format!(
+                    "failed to canonicalize worktrees directory {}: {e}",
+                    expected_parent.display()
+                ))
+            })?;
+            let canon_wt = wt.canonicalize().map_err(|e| {
+                SteadloopError::Worktree(format!(
+                    "failed to canonicalize worktree path {}: {e}",
+                    wt.display()
+                ))
+            })?;
+            if !canon_wt.starts_with(&canon_parent) || canon_wt == canon_parent {
+                return Err(SteadloopError::Worktree(format!(
+                    "refusing to clean up worktree outside {}: {}",
+                    expected_parent.display(),
+                    wt.display()
+                )));
+            }
+        }
+
+        let res = self.worktrees.cleanup_worktree(
+            &task.repo_path,
+            wt,
+            task.branch_name.as_deref(),
+            delete_branch,
+        )?;
+
+        let updated = {
+            let _guard = self
+                .commit_publish_lock
+                .lock()
+                .expect("commit_publish_lock poisoned");
+            let updated = self.storage.clear_task_worktree(id, res.deleted_branch)?;
+            self.event_hub
+                .publish(StreamPayload::TaskUpdated(updated.clone()));
+            updated
+        };
+        self.publish_conflicts_updated();
+
+        self.storage.append_audit_log(
+            "worktree_cleaned",
+            Some(id.as_str()),
+            &updated.title,
+        )?;
+        Ok(res)
     }
 
     pub fn request_changes(&self, id: &TaskId, feedback: &str) -> Result<TaskRecord> {
@@ -3115,5 +3244,157 @@ mod tests {
         let actions: Vec<&str> = logs.iter().map(|l| l.0.as_str()).collect();
         assert!(actions.contains(&"task_paused"));
         assert!(actions.contains(&"task_manual_handoff"));
+    }
+
+    #[tokio::test]
+    async fn guided_integration_and_cleanup_enforce_states_and_audit() {
+        let home = tempfile::TempDir::new().unwrap();
+        let repo = tempfile::TempDir::new().unwrap();
+        let rp = repo.path();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        std::fs::write(rp.join("README.md"), "# base\n").unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["add", "README.md"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
+        let cfg = SteadloopConfig::for_home(home.path());
+        let storage = Storage::open(&cfg.db_path).unwrap();
+        let engine = RuntimeEngine::new(cfg, storage, Vec::new());
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "Integrate me".into(),
+                prompt: "Work".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: rp.to_path_buf(),
+                base_branch: Some("main".into()),
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+
+        // Requires worktree_path
+        assert!(engine.integration_check(&task.id).is_err());
+
+        let wt = engine
+            .worktrees
+            .ensure_task_worktree(rp, &task.id, Some("main"))
+            .unwrap();
+        engine
+            .storage
+            .set_task_worktree(&task.id, &wt.worktree_path, &wt.branch_name)
+            .unwrap();
+        std::fs::write(wt.worktree_path.join("out.txt"), "done\n").unwrap();
+
+        // Rejects integration while Pending
+        assert!(
+            engine
+                .integrate_task(
+                    &task.id,
+                    IntegrationStrategy::MergeNoFf,
+                    true,
+                    Some("commit"),
+                )
+                .is_err()
+        );
+        // Rejects cleanup while non-terminal
+        assert!(matches!(
+            engine.cleanup_task_worktree(&task.id, true),
+            Err(SteadloopError::Conflict(_))
+        ));
+
+        // Transition to ReviewRequired
+        engine
+            .storage
+            .transition_task(&task.id, TaskState::Assigned, None, None, None, false, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(&task.id, TaskState::Running, None, None, None, true, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(
+                &task.id,
+                TaskState::ReviewRequired,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let check = engine.integration_check(&task.id).unwrap();
+        assert!(check.worktree_dirty);
+        assert!(check.can_merge);
+
+        let res = engine
+            .integrate_task(
+                &task.id,
+                IntegrationStrategy::MergeNoFf,
+                true,
+                Some("commit work"),
+            )
+            .unwrap();
+        assert!(res.merged);
+        assert!(res.approved);
+        assert_eq!(
+            engine.storage.get_task(&task.id).unwrap().state,
+            TaskState::Completed
+        );
+        assert_eq!(
+            std::fs::read_to_string(rp.join("out.txt")).unwrap(),
+            "done\n"
+        );
+
+        let sub = engine.subscribe_stream_from(None);
+        let mut rx = sub.rx;
+        let cleanup = engine.cleanup_task_worktree(&task.id, true).unwrap();
+        assert!(cleanup.removed_worktree);
+        assert!(cleanup.deleted_branch);
+        assert!(
+            engine
+                .storage
+                .get_task(&task.id)
+                .unwrap()
+                .worktree_path
+                .is_none()
+        );
+
+        let ev1 = rx.try_recv().unwrap();
+        let ev2 = rx.try_recv().unwrap();
+        assert!(matches!(ev1.payload, StreamPayload::TaskUpdated(_)));
+        assert!(matches!(ev2.payload, StreamPayload::ConflictsUpdated(_)));
+
+        let logs = engine.storage.list_audit_logs(10).unwrap();
+        let actions: Vec<&str> = logs.iter().map(|l| l.0.as_str()).collect();
+        assert!(actions.contains(&"task_integrated"));
+        assert!(actions.contains(&"worktree_cleaned"));
     }
 }

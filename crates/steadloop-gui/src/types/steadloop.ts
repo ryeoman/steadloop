@@ -377,3 +377,38 @@ export interface SyncSnapshot {
   active_sessions: Record<string, LiveSessionSnapshot>;
   conflicts: Record<string, TaskConflictInfo>;
 }
+
+export type IntegrationStrategy =
+  | "merge_ff_only"
+  | "merge_no_ff"
+  | "export_patch";
+
+export interface IntegrationCheck {
+  base_branch: string;
+  task_branch: string;
+  ahead_count: number;
+  behind_count: number;
+  repo_dirty: boolean;
+  worktree_dirty: boolean;
+  uncommitted_files: string[];
+  has_conflicts: boolean;
+  conflict_files: string[];
+  can_ff: boolean;
+  can_merge: boolean;
+  warnings: string[];
+}
+
+export interface IntegrationResult {
+  strategy: IntegrationStrategy;
+  merged: boolean;
+  approved: boolean;
+  commit_sha: string | null;
+  patch: string | null;
+  message: string;
+}
+
+export interface WorktreeCleanupResult {
+  removed_worktree: boolean;
+  deleted_branch: boolean;
+  branch_name: string | null;
+}

@@ -21,9 +21,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 pub use steadloop_core::TaskConflictInfo;
 use steadloop_core::{
-    AgentEvent, Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord,
-    ProviderHealthRecord, ProviderId, Result, ResyncReason, ResyncRequired, SteadloopError,
-    StreamEnvelope, SyncSnapshot, TaskId, TaskRecord, TaskSpec, TaskState, UpdateInfo,
+    AgentEvent, Checkpoint, ExecutionRecord, IntegrationCheck, IntegrationResult,
+    IntegrationStrategy, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord, ProviderId,
+    Result, ResyncReason, ResyncRequired, SteadloopError, StreamEnvelope, SyncSnapshot, TaskId,
+    TaskRecord, TaskSpec, TaskState, UpdateInfo, WorktreeCleanupResult,
 };
 use steadloop_runtime::RuntimeEngine;
 use steadloop_worktree::{WorktreeDiff, WorktreeSnapshot};
@@ -81,6 +82,20 @@ pub struct RequestChangesRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FollowUpRequest {
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrateTaskRequest {
+    pub strategy: IntegrationStrategy,
+    #[serde(default)]
+    pub approve_on_success: bool,
+    pub commit_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupWorktreeRequest {
+    #[serde(default)]
+    pub delete_branch: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +170,9 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/tasks/{id}/pause", post(handle_pause_task))
         .route("/tasks/{id}/handoff", post(handle_handoff_task))
         .route("/tasks/{id}/approve", post(handle_approve_task))
+        .route("/tasks/{id}/integration-check", get(handle_integration_check))
+        .route("/tasks/{id}/integrate", post(handle_integrate_task))
+        .route("/tasks/{id}/worktree/cleanup", post(handle_cleanup_worktree))
         .route("/tasks/{id}/request-changes", post(handle_request_changes))
         .route("/tasks/{id}/follow-up", post(handle_follow_up_task))
         .route("/tasks/{id}/archive", post(handle_archive_task))
@@ -571,6 +589,56 @@ async fn handle_approve_task(
     Ok(Json(task))
 }
 
+async fn handle_integration_check(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<IntegrationCheck>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let check = state.engine.integration_check(&tid).map_err(map_err)?;
+    Ok(Json(check))
+}
+
+async fn handle_integrate_task(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<IntegrateTaskRequest>,
+) -> std::result::Result<Json<IntegrationResult>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let res = state
+        .engine
+        .integrate_task(
+            &tid,
+            req.strategy,
+            req.approve_on_success,
+            req.commit_message.as_deref(),
+        )
+        .map_err(map_err)?;
+    if res.approved {
+        let engine = state.engine.clone();
+        let tid_clone = tid.clone();
+        tokio::spawn(async move {
+            if let Err(e) = engine.dispatch_ready_dependents(&tid_clone).await {
+                tracing::error!(task_id = %tid_clone, error = %e, "failed to dispatch dependent tasks");
+            }
+        });
+    }
+    Ok(Json(res))
+}
+
+async fn handle_cleanup_worktree(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    body: Option<Json<CleanupWorktreeRequest>>,
+) -> std::result::Result<Json<WorktreeCleanupResult>, (StatusCode, String)> {
+    let tid = TaskId::from_string(id);
+    let delete_branch = body.map(|Json(req)| req.delete_branch).unwrap_or(false);
+    let res = state
+        .engine
+        .cleanup_task_worktree(&tid, delete_branch)
+        .map_err(map_err)?;
+    Ok(Json(res))
+}
+
 async fn handle_request_changes(
     State(state): State<ApiState>,
     Path(id): Path<String>,
@@ -979,6 +1047,41 @@ impl ApiClient {
 
     pub async fn approve_task(&self, id: &str) -> Result<TaskRecord> {
         self.post_empty(&format!("/tasks/{id}/approve")).await
+    }
+
+    pub async fn integration_check(&self, id: &str) -> Result<IntegrationCheck> {
+        self.get_json(&format!("/tasks/{id}/integration-check"))
+            .await
+    }
+
+    pub async fn integrate_task(
+        &self,
+        id: &str,
+        strategy: IntegrationStrategy,
+        approve_on_success: bool,
+        commit_message: Option<&str>,
+    ) -> Result<IntegrationResult> {
+        self.post_json(
+            &format!("/tasks/{id}/integrate"),
+            &IntegrateTaskRequest {
+                strategy,
+                approve_on_success,
+                commit_message: commit_message.map(str::to_string),
+            },
+        )
+        .await
+    }
+
+    pub async fn cleanup_task_worktree(
+        &self,
+        id: &str,
+        delete_branch: bool,
+    ) -> Result<WorktreeCleanupResult> {
+        self.post_json(
+            &format!("/tasks/{id}/worktree/cleanup"),
+            &CleanupWorktreeRequest { delete_branch },
+        )
+        .await
     }
 
     pub async fn archive_task(&self, id: &str) -> Result<TaskRecord> {
@@ -1445,5 +1548,110 @@ mod tests {
         client.reload_token("wrong-token".into());
         let unauth = client.sync_snapshot().await.unwrap_err();
         assert!(unauth.to_string().contains("401"));
+    }
+
+    #[tokio::test]
+    async fn api_exposes_integration_check_integrate_and_cleanup() {
+        let (addr, engine) = spawn_test_server().await;
+        let client = ApiClient::new(&addr, "test-token");
+
+        let repo = tempfile::TempDir::new().unwrap();
+        let rp = repo.path();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        std::fs::write(rp.join("README.md"), "# api test\n").unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["add", "README.md"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(rp)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
+        let task = engine
+            .submit_task(&TaskSpec {
+                title: "API integration task".into(),
+                prompt: "p".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Low,
+                effort: EffortLevel::Low,
+                repo_path: rp.to_path_buf(),
+                base_branch: Some("main".into()),
+                routing_policy: RoutingPolicy::Balanced,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![],
+            })
+            .unwrap();
+
+        let wt = engine
+            .worktrees
+            .ensure_task_worktree(rp, &task.id, Some("main"))
+            .unwrap();
+        engine
+            .storage
+            .set_task_worktree(&task.id, &wt.worktree_path, &wt.branch_name)
+            .unwrap();
+        std::fs::write(wt.worktree_path.join("api.txt"), "hello api\n").unwrap();
+
+        engine
+            .storage
+            .transition_task(&task.id, TaskState::Assigned, None, None, None, false, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(&task.id, TaskState::Running, None, None, None, true, false)
+            .unwrap();
+        engine
+            .storage
+            .transition_task(
+                &task.id,
+                TaskState::ReviewRequired,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let check = client.integration_check(task.id.as_str()).await.unwrap();
+        assert!(check.worktree_dirty);
+        assert!(check.can_merge);
+
+        let integrated = client
+            .integrate_task(
+                task.id.as_str(),
+                IntegrationStrategy::MergeNoFf,
+                true,
+                Some("api commit"),
+            )
+            .await
+            .unwrap();
+        assert!(integrated.merged);
+        assert!(integrated.approved);
+
+        let cleaned = client
+            .cleanup_task_worktree(task.id.as_str(), true)
+            .await
+            .unwrap();
+        assert!(cleaned.removed_worktree);
+        assert!(cleaned.deleted_branch);
     }
 }

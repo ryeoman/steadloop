@@ -717,6 +717,48 @@ impl Default for StreamStateSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationStrategy {
+    MergeFfOnly,
+    #[default]
+    MergeNoFf,
+    ExportPatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationCheck {
+    pub base_branch: String,
+    pub task_branch: String,
+    pub ahead_count: u32,
+    pub behind_count: u32,
+    pub repo_dirty: bool,
+    pub worktree_dirty: bool,
+    pub uncommitted_files: Vec<String>,
+    pub has_conflicts: bool,
+    pub conflict_files: Vec<String>,
+    pub can_ff: bool,
+    pub can_merge: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationResult {
+    pub strategy: IntegrationStrategy,
+    pub merged: bool,
+    pub approved: bool,
+    pub commit_sha: Option<String>,
+    pub patch: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCleanupResult {
+    pub removed_worktree: bool,
+    pub deleted_branch: bool,
+    pub branch_name: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,5 +930,58 @@ mod tests {
         let decoded: TaskRecord = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.blocked_reason, None);
         assert_eq!(decoded.cooldown_retry_count, 0);
+    }
+
+    #[test]
+    fn integration_models_round_trip_serde() {
+        let strategy = IntegrationStrategy::MergeFfOnly;
+        assert_eq!(serde_json::to_string(&strategy).unwrap(), "\"merge_ff_only\"");
+        assert_eq!(
+            serde_json::to_string(&IntegrationStrategy::MergeNoFf).unwrap(),
+            "\"merge_no_ff\""
+        );
+        assert_eq!(
+            serde_json::to_string(&IntegrationStrategy::ExportPatch).unwrap(),
+            "\"export_patch\""
+        );
+
+        let check = IntegrationCheck {
+            base_branch: "main".into(),
+            task_branch: "steadloop/t1".into(),
+            ahead_count: 2,
+            behind_count: 0,
+            repo_dirty: false,
+            worktree_dirty: true,
+            uncommitted_files: vec!["src/lib.rs".into()],
+            has_conflicts: false,
+            conflict_files: vec![],
+            can_ff: true,
+            can_merge: true,
+            warnings: vec!["Worktree has uncommitted changes".into()],
+        };
+        let decoded_check: IntegrationCheck =
+            serde_json::from_str(&serde_json::to_string(&check).unwrap()).unwrap();
+        assert_eq!(decoded_check, check);
+
+        let res = IntegrationResult {
+            strategy: IntegrationStrategy::MergeNoFf,
+            merged: true,
+            approved: true,
+            commit_sha: Some("abc1234".into()),
+            patch: None,
+            message: "Merged".into(),
+        };
+        let decoded_res: IntegrationResult =
+            serde_json::from_str(&serde_json::to_string(&res).unwrap()).unwrap();
+        assert_eq!(decoded_res, res);
+
+        let cleanup = WorktreeCleanupResult {
+            removed_worktree: true,
+            deleted_branch: true,
+            branch_name: Some("steadloop/t1".into()),
+        };
+        let decoded_cleanup: WorktreeCleanupResult =
+            serde_json::from_str(&serde_json::to_string(&cleanup).unwrap()).unwrap();
+        assert_eq!(decoded_cleanup, cleanup);
     }
 }

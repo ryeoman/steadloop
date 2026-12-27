@@ -15,8 +15,9 @@ use steadloop_api::{
     TaskLogsResponse,
 };
 use steadloop_core::{
-    Checkpoint, ExecutionRecord, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord,
-    SteadloopConfig, StreamStateSnapshot, TaskRecord, TaskSpec, UpdateInfo,
+    Checkpoint, ExecutionRecord, IntegrationCheck, IntegrationResult, IntegrationStrategy,
+    LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord, SteadloopConfig, StreamStateSnapshot,
+    TaskRecord, TaskSpec, UpdateInfo, WorktreeCleanupResult,
 };
 use steadloop_worktree::WorktreeDiff;
 use stream::StreamSupervisorHandle;
@@ -199,6 +200,43 @@ async fn handoff_task(
 #[tauri::command]
 async fn approve_task(state: State<'_, GuiState>, id: String) -> Result<TaskRecord, String> {
     state.client().await.approve_task(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_task_integration_check(
+    state: State<'_, GuiState>,
+    id: String,
+) -> Result<IntegrationCheck, String> {
+    let client = state.client().await;
+    client.integration_check(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn integrate_task(
+    state: State<'_, GuiState>,
+    id: String,
+    strategy: IntegrationStrategy,
+    approve_on_success: bool,
+    commit_message: Option<String>,
+) -> Result<IntegrationResult, String> {
+    let client = state.client().await;
+    client
+        .integrate_task(&id, strategy, approve_on_success, commit_message.as_deref())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cleanup_task_worktree(
+    state: State<'_, GuiState>,
+    id: String,
+    delete_branch: bool,
+) -> Result<WorktreeCleanupResult, String> {
+    let client = state.client().await;
+    client
+        .cleanup_task_worktree(&id, delete_branch)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -465,6 +503,9 @@ pub fn run() {
             pause_task,
             handoff_task,
             approve_task,
+            get_task_integration_check,
+            integrate_task,
+            cleanup_task_worktree,
             archive_task,
             unarchive_task,
             get_repo_summary,
