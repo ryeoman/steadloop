@@ -120,6 +120,8 @@ An agent that hits a limit cannot be asked for a summary, so `progress` is worke
 ### Project Checks
 A project can have a `setup_command` and a `check_command`. Both run while the task is `RUNNING`, so it can still be cancelled, paused or handed off. They are recorded as `check_started` and `check_finished` events.
 
+The project's `copy_files` are copied into the worktree first, if they are missing there.
+
 1. **Setup** runs before the agent if the worktree is new, or if the current setup command has not passed there yet. If it fails, the task is `BLOCKED` with `setup_failed`.
 2. **Check** runs when an agent ends successfully and the task has changes. If it passes, the task goes to `REVIEW_REQUIRED`.
 3. If it fails or times out, Steadloop saves a checkpoint and starts another attempt, with the same agent if that is available. This does not count as a handoff. There are at most `max_check_repairs` (2) of these since the user's last message.

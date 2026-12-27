@@ -21,7 +21,7 @@ use steadloop_providers::project_command::ProjectCommand;
 use steadloop_providers::{AgentProvider, ExecutionRequest, ProviderStreamEvent};
 use steadloop_router::TaskRouter;
 use steadloop_storage::Storage;
-use steadloop_worktree::{WorktreeManager, WorktreeSnapshot};
+use steadloop_worktree::{WorktreeManager, WorktreeSnapshot, check_copyable, copy_ignored_file};
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -893,6 +893,33 @@ impl RuntimeEngine {
         Ok(proj)
     }
 
+    /// Replaces the list of ignored files that task worktrees get a copy of.
+    pub fn set_project_copy_files(&self, id: &str, files: &[String]) -> Result<ProjectRecord> {
+        let mut wanted: Vec<String> = Vec::new();
+        for file in files.iter().map(|f| f.trim()).filter(|f| !f.is_empty()) {
+            if !wanted.iter().any(|w| w == file) {
+                wanted.push(file.to_string());
+            }
+        }
+        let project = self
+            .storage
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id.as_str() == id)
+            .ok_or_else(|| SteadloopError::NotFound(format!("project {id}")))?;
+        for file in &wanted {
+            check_copyable(&project.repo_path, file)?;
+        }
+        let _guard = self
+            .commit_publish_lock
+            .lock()
+            .expect("commit_publish_lock poisoned");
+        let proj = self.storage.set_project_copy_files(id, &wanted)?;
+        self.event_hub
+            .publish(StreamPayload::ProjectUpdated(proj.clone()));
+        Ok(proj)
+    }
+
     pub fn compute_task_conflicts(&self) -> Result<HashMap<String, TaskConflictInfo>> {
         let tasks = self.storage.list_tasks(None)?;
         let mut by_repo: HashMap<PathBuf, Vec<(String, Vec<String>)>> = HashMap::new();
@@ -1687,6 +1714,14 @@ impl RuntimeEngine {
                 engine: self,
                 task_id: task.id.clone(),
             };
+
+            for file in project.iter().flat_map(|p| &p.copy_files) {
+                match copy_ignored_file(&task.repo_path, &wt_info.worktree_path, file) {
+                    Ok(true) => self.append_task_log(task_id, &format!("Copied {file}")),
+                    Ok(false) => {}
+                    Err(e) => self.append_task_log(task_id, &format!("Did not copy {file}: {e}")),
+                }
+            }
 
             if let Some(command) = setup_command
                 && (wt_is_new || !setup_is_done(&self.collect_progress(&task)?, command))

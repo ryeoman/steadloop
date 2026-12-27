@@ -349,6 +349,8 @@ export interface ProjectRecord {
   run_command?: string | null;
   setup_command?: string | null;
   check_command?: string | null;
+  /** Files that git ignores but tasks need, such as .env. */
+  copy_files?: string[];
 }
 
 export interface DaemonStatus {

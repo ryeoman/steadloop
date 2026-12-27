@@ -26,7 +26,12 @@ export interface RepoNodeData extends Record<string, unknown> {
   onOpenEditor: (path: string) => void;
   onRunProjectCommand: (projectId: string) => void;
   onSetProjectRunCommand: (projectId: string, command: string | null) => void;
-  onSetProjectChecks: (projectId: string, setup: string, check: string) => void;
+  onSetProjectChecks: (
+    projectId: string,
+    setup: string,
+    check: string,
+    copyFiles: string[],
+  ) => void;
 }
 
 export interface TaskNodeData extends Record<string, unknown> {
@@ -131,7 +136,12 @@ export interface ComputeLayoutArgs {
     onOpenEditor: (path: string) => void;
     onRunProjectCommand: (projectId: string) => void;
     onSetProjectRunCommand: (projectId: string, command: string | null) => void;
-    onSetProjectChecks: (projectId: string, setup: string, check: string) => void;
+    onSetProjectChecks: (
+    projectId: string,
+    setup: string,
+    check: string,
+    copyFiles: string[],
+  ) => void;
     onSelectTask: (
       taskId: string,
       tab?: "output" | "diff" | "checkpoints" | "prompt",

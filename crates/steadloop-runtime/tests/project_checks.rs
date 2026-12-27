@@ -309,6 +309,34 @@ async fn a_dependent_task_builds_on_approved_but_unmerged_work() {
     );
 }
 
+#[tokio::test]
+async fn listed_ignored_files_are_there_before_setup() {
+    let f = Fixture::new(Some("grep -q A=1 .env"), None).await;
+    std::fs::write(f.repo.path().join(".git/info/exclude"), ".env\nmissing\n").unwrap();
+    std::fs::write(f.repo.path().join(".env"), "A=1\n").unwrap();
+    let project = &f.engine.storage.list_projects().unwrap()[0];
+    let set = |files: &[&str]| {
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        f.engine
+            .set_project_copy_files(project.id.as_str(), &files)
+            .map(|p| p.copy_files)
+    };
+    assert!(set(&["../secret"]).is_err());
+    assert!(set(&["tracked.txt"]).is_err());
+    assert_eq!(
+        set(&[" .env ", "", ".env", "missing"]).unwrap(),
+        [".env", "missing"]
+    );
+
+    let task = f.submit(AgentRole::Coder);
+    f.claude.push_behavior(writes("feature.txt"));
+    let done = f.run(&task).await;
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    f.engine.approve_task(&task.id).unwrap();
+    let diff = f.engine.integration_check(&task.id).unwrap();
+    assert!(!format!("{diff:?}").contains(".env"));
+}
+
 async fn wait_for(path: &Path) {
     for _ in 0..200 {
         if path.exists() {

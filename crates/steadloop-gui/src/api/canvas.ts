@@ -27,8 +27,18 @@ export const canvasApi = {
   setProjectRunCommand: (id: string, runCommand: string | null) =>
     invoke<ProjectRecord>("set_project_run_command", { id, runCommand }),
   /** A blank command is removed. */
-  setProjectChecks: (id: string, setupCommand: string, checkCommand: string) =>
-    invoke<ProjectRecord>("set_project_checks", { id, setupCommand, checkCommand }),
+  setProjectChecks: (
+    id: string,
+    setupCommand: string,
+    checkCommand: string,
+    copyFiles: string[],
+  ) =>
+    invoke<ProjectRecord>("set_project_checks", {
+      id,
+      setupCommand,
+      checkCommand,
+      copyFiles,
+    }),
   runProjectCommand: (projectId: string) =>
     invoke<void>("run_project_command", { projectId }),
   openInTerminal: (path: string) =>

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use steadloop_core::{
     IntegrationCheck, IntegrationResult, IntegrationStrategy, Result, SteadloopError, TaskId,
@@ -735,6 +735,56 @@ impl WorktreeManager {
     }
 }
 
+/// Refuses a file that must not be copied into worktrees: one outside the repository, or one that
+/// git doesn't ignore, because its contents would then end up in the task's diff and commits.
+pub fn check_copyable(root: &Path, file: &str) -> Result<()> {
+    let refuse = |why: &str| {
+        Err(SteadloopError::Conflict(format!(
+            "can't copy {file}: {why}"
+        )))
+    };
+    let path = Path::new(file);
+    let is_plain = path.components().all(|c| match c {
+        Component::Normal(name) => !name.eq_ignore_ascii_case(".git"),
+        _ => false,
+    });
+    if file.is_empty() || !is_plain {
+        return refuse("use a path inside the repository, such as .env or config/local.json");
+    }
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "-q", "--", file])
+        .output()
+        .map_err(|e| SteadloopError::Worktree(format!("failed to run git check-ignore: {e}")))?;
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(1) => refuse("git does not ignore it. Add it to .gitignore and commit that"),
+        _ => refuse(String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
+/// Copies a file from the repository into a worktree that lacks it. `false` if it is there already.
+pub fn copy_ignored_file(repo_path: &Path, worktree_path: &Path, file: &str) -> Result<bool> {
+    let target = worktree_path.join(file);
+    if target.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    check_copyable(worktree_path, file)?;
+    let source = repo_path.join(file);
+    if !source.is_file() {
+        return Err(SteadloopError::NotFound(format!(
+            "{} is not a file",
+            source.display()
+        )));
+    }
+    // git check-ignore refuses paths behind a symlink, so this stays inside the worktree.
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&source, &target)?;
+    Ok(true)
+}
+
 fn task_worktree_path(repo_path: &Path, task_id: &TaskId) -> PathBuf {
     repo_path
         .join(".steadloop")
@@ -971,6 +1021,50 @@ mod tests {
         let err = mgr.prepare_start(p, &id, Some("main"), &deps).unwrap_err();
         assert!(matches!(err, SteadloopError::Conflict(_)), "{err}");
         assert!(!task_worktree_path(p, &id).exists());
+    }
+
+    #[test]
+    fn copies_only_ignored_files_inside_the_worktree() {
+        let repo = init_repo();
+        let p = repo.path();
+        std::fs::write(p.join(".gitignore"), ".env\nconfig/local.json\nlink/\n").unwrap();
+        run_git(p, &["add", "-A"]).unwrap();
+        run_git(p, &["commit", "-m", "ignore"]).unwrap();
+        std::fs::write(p.join(".env"), "A=1\n").unwrap();
+        std::fs::create_dir(p.join("config")).unwrap();
+        std::fs::write(p.join("config/local.json"), "{}").unwrap();
+        let mgr = WorktreeManager::new();
+        let wt = mgr
+            .ensure_task_worktree(p, &TaskId::new(), Some("main"))
+            .unwrap()
+            .worktree_path;
+
+        assert!(copy_ignored_file(p, &wt, ".env").unwrap());
+        assert!(copy_ignored_file(p, &wt, "config/local.json").unwrap());
+        assert!(!mgr.has_task_changes(p, &wt, Some("main")).unwrap());
+        std::fs::write(wt.join(".env"), "A=2\n").unwrap();
+        assert!(!copy_ignored_file(p, &wt, ".env").unwrap());
+        assert_eq!(std::fs::read_to_string(wt.join(".env")).unwrap(), "A=2\n");
+
+        for bad in [
+            "",
+            "README.md",
+            "new.txt",
+            "/etc/hosts",
+            "../x",
+            ".git/config",
+        ] {
+            assert!(check_copyable(p, bad).is_err(), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir(p.join("link")).unwrap();
+            std::fs::write(p.join("link/.env"), "A=1\n").unwrap();
+            std::os::unix::fs::symlink(outside.path(), wt.join("link")).unwrap();
+            assert!(copy_ignored_file(p, &wt, "link/.env").is_err());
+            assert!(!outside.path().join(".env").exists());
+        }
     }
 
     #[test]

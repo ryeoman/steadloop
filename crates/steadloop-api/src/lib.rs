@@ -145,13 +145,15 @@ pub struct SetRunCommandRequest {
     pub run_command: Option<String>,
 }
 
-/// Leave a command out to keep it, or send it blank to remove it.
+/// Leave a field out to keep it. A blank command or an empty list removes it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SetProjectChecksRequest {
     #[serde(default)]
     pub setup_command: Option<String>,
     #[serde(default)]
     pub check_command: Option<String>,
+    #[serde(default)]
+    pub copy_files: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -795,6 +797,13 @@ async fn handle_set_project_checks(
     Path(id): Path<String>,
     Json(req): Json<SetProjectChecksRequest>,
 ) -> std::result::Result<Json<ProjectRecord>, (StatusCode, String)> {
+    // First, because this one can be refused.
+    if let Some(files) = &req.copy_files {
+        state
+            .engine
+            .set_project_copy_files(&id, files)
+            .map_err(map_err)?;
+    }
     let proj = state
         .engine
         .set_project_checks(

@@ -484,9 +484,9 @@ export default function App() {
                   .runProjectCommand(pid)
                   .catch((e) => setErrorBanner(String(e)))
               }
-              onSetProjectChecks={(pid, setup, check) =>
+              onSetProjectChecks={(pid, setup, check, copy) =>
                 canvasApi
-                  .setProjectChecks(pid, setup, check)
+                  .setProjectChecks(pid, setup, check, copy)
                   .then(() => refreshAll())
                   .catch((e) => setErrorBanner(String(e)))
               }

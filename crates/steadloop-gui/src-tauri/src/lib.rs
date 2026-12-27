@@ -324,6 +324,7 @@ async fn set_project_checks(
     id: String,
     setup_command: Option<String>,
     check_command: Option<String>,
+    copy_files: Option<Vec<String>>,
 ) -> Result<ProjectRecord, String> {
     state
         .client()
@@ -333,6 +334,7 @@ async fn set_project_checks(
             &SetProjectChecksRequest {
                 setup_command,
                 check_command,
+                copy_files,
             },
         )
         .await

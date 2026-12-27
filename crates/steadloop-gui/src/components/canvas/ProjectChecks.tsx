@@ -4,7 +4,12 @@ import type { ProjectRecord } from "../../types/steadloop";
 
 interface ProjectChecksProps {
   project: ProjectRecord;
-  onSave: (projectId: string, setup: string, check: string) => void;
+  onSave: (
+    projectId: string,
+    setup: string,
+    check: string,
+    copyFiles: string[],
+  ) => void;
 }
 
 const inputStyle = {
@@ -18,16 +23,19 @@ const inputStyle = {
   color: "var(--text-primary)",
 } as const;
 
-/** The commands that Steadloop runs in the worktree of each of the project's tasks. */
+/** The commands that Steadloop runs in each task's worktree, and the files it copies there. */
 export function ProjectChecks({ project, onSave }: ProjectChecksProps) {
   const [editing, setEditing] = useState(false);
   const [setup, setSetup] = useState("");
   const [check, setCheck] = useState("");
+  const [copy, setCopy] = useState("");
+  const copyFiles = project.copy_files ?? [];
 
   const startEditing = (e: React.MouseEvent) => {
     e.stopPropagation();
     setSetup(project.setup_command ?? "");
     setCheck(project.check_command ?? "");
+    setCopy(copyFiles.join(", "));
     setEditing(true);
   };
 
@@ -39,7 +47,8 @@ export function ProjectChecks({ project, onSave }: ProjectChecksProps) {
         onSubmit={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          onSave(project.id, setup.trim(), check.trim());
+          const files = copy.split(",").map((f) => f.trim());
+          onSave(project.id, setup.trim(), check.trim(), files.filter(Boolean));
           setEditing(false);
         }}
         onKeyDown={(e) => {
@@ -70,6 +79,16 @@ export function ProjectChecks({ project, onSave }: ProjectChecksProps) {
             style={inputStyle}
           />
         </label>
+        <label title="Files that git ignores. Agents can read the copies.">
+          Ignored files to copy, separated by commas
+          <input
+            type="text"
+            value={copy}
+            onChange={(e) => setCopy(e.target.value)}
+            placeholder="e.g. .env"
+            style={inputStyle}
+          />
+        </label>
         <button
           type="submit"
           className="btn btn-primary"
@@ -81,7 +100,7 @@ export function ProjectChecks({ project, onSave }: ProjectChecksProps) {
     );
   }
 
-  if (!project.setup_command && !project.check_command) {
+  if (!project.setup_command && !project.check_command && !copyFiles.length) {
     return (
       <button
         className="nodrag"
@@ -111,15 +130,17 @@ export function ProjectChecks({ project, onSave }: ProjectChecksProps) {
           whiteSpace: "nowrap",
           flex: 1,
         }}
-        title={`Setup: ${project.setup_command ?? "not set"}\nCheck: ${project.check_command ?? "not set"}`}
+        title={`Setup: ${project.setup_command ?? "not set"}\nCheck: ${project.check_command ?? "not set"}\nCopied files: ${copyFiles.join(", ") || "none"}`}
       >
         {project.check_command
           ? `Check: ${project.check_command}`
-          : `Setup: ${project.setup_command}`}
+          : project.setup_command
+            ? `Setup: ${project.setup_command}`
+            : `Copies ${copyFiles.join(", ")}`}
       </span>
       <button
         className="node-icon-btn nodrag"
-        title="Edit setup and check commands"
+        title="Edit setup, check and copied files"
         onClick={startEditing}
       >
         <Pencil size={10} />
