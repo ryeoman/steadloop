@@ -182,7 +182,7 @@ The v0.1 MCP surface exposes provider-agnostic task orchestration tools:
   | :--- | :--- | :--- |
   | Claude Code | `--permission-mode acceptEdits` | File edits and basic file commands (`mkdir`, `mv`, `cp`, ...) in the working directory. Other shell commands that need approval are denied. |
   | Codex | `--sandbox workspace-write` | Edits and sandboxed commands that write only to the working directory and temp directories. |
-  | Antigravity | `--mode accept-edits` | File edits in the workspace. Shell commands that need approval are denied. |
+  | Antigravity | `--mode accept-edits` | File edits in the workspace. A denied shell command ends the run, so the adapter tells the agent to use only its file tools. |
 
-  Rules in the user's own CLI settings still apply, so allowing a test command there lets agents run it.
+  Rules in the user's own CLI settings still apply, so allowing a test command there lets Claude Code run it.
 - **Recursion protection**: When Steadloop spawns a provider CLI to execute a task, it passes an empty/restricted MCP config and increments `STEADLOOP_DELEGATION_DEPTH` (rejecting nested delegation beyond the configured limit) so a worker agent cannot recursively invoke Steadloop.

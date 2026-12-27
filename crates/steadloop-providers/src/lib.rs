@@ -540,12 +540,18 @@ impl Default for AntigravityAdapter {
     }
 }
 
+/// `agy -p` ends the whole run, still with exit code 0, when a shell command is denied. Agents
+/// tend to start with `git status`, so tell them to stay with the tools they are allowed to use.
+const AGY_TOOL_NOTE: &str = "\nTool limits for this run: shell commands that need approval are \
+    denied, and a denied command ends the run before the work is done. Do not run shell commands, \
+    including `ls` and `git`. List, read, create and edit files with your file tools instead.\n";
+
 impl AntigravityAdapter {
     fn build_command(&self, req: &ExecutionRequest) -> Command {
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&req.worktree_path)
             .arg("-p")
-            .arg(&req.prompt)
+            .arg(format!("{}{AGY_TOOL_NOTE}", req.prompt))
             // Approves file edits inside the workspace only. Set explicitly because the default
             // mode depends on the account, the OS and the user's `agentMode` setting.
             .arg("--mode")
@@ -1265,7 +1271,7 @@ mod tests {
                 args.windows(2).any(|w| w == expected),
                 "missing {expected:?} in {args:?}"
             );
-            assert!(args.contains(&req.prompt));
+            assert!(args.iter().any(|a| a.starts_with(&req.prompt)));
             assert_eq!(
                 cmd.as_std().get_current_dir(),
                 Some(req.worktree_path.as_path())
@@ -1277,6 +1283,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn agy_prompt_warns_that_denied_commands_end_the_run() {
+        let args = args_of(&AntigravityAdapter::default().build_command(&test_request()));
+        assert!(args[1].contains("Do not run shell commands"), "{args:?}");
     }
 
     #[cfg(unix)]
