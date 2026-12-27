@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use steadloop_core::{ResyncReason, StreamEnvelope, StreamHello, StreamPayload};
 use tokio::sync::broadcast;
 
