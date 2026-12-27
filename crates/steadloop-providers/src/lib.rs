@@ -1,7 +1,9 @@
+pub mod failure;
 pub mod stream_parsers;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use failure::{ReportedError, classify_cli_failure};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -84,46 +86,24 @@ pub fn apply_billing_and_recursion_env(cmd: &mut Command, req: &ExecutionRequest
     }
 }
 
-pub fn classify_cli_failure(exit_code: Option<i32>, combined_output: &str) -> FailureKind {
-    let lower = combined_output.to_ascii_lowercase();
-    if lower.contains("rate_limit")
-        || lower.contains("rate limit")
-        || lower.contains("429")
-        || lower.contains("quota exceeded")
-        || lower.contains("too many requests")
-    {
-        FailureKind::RateLimit
-    } else if lower.contains("authentication_failed")
-        || lower.contains("not logged in")
-        || lower.contains("unauthorized")
-        || lower.contains("please login")
-        || lower.contains("auth required")
-    {
-        FailureKind::AuthError
-    } else if lower.contains("billing_error")
-        || lower.contains("insufficient_quota")
-        || lower.contains("billing")
-        || lower.contains("subscription")
-    {
-        FailureKind::BillingError
-    } else if lower.contains("model_not_found")
-        || lower.contains("unknown model")
-        || lower.contains("model unavailable")
-    {
-        FailureKind::ModelUnavailable
-    } else if lower.contains("context length") || lower.contains("context_exhausted") {
-        FailureKind::ContextExhausted
-    } else if lower.contains("econnreset")
-        || lower.contains("etimedout")
-        || lower.contains("network")
-        || lower.contains("dns")
-    {
-        FailureKind::TransientNetwork
-    } else if exit_code.is_none() {
-        FailureKind::CliCrash
-    } else {
-        FailureKind::ToolOrTaskFailure
-    }
+/// Classifies a failed run and picks the message to show for it.
+fn describe_failure(
+    exit_code: Option<i32>,
+    reported: Option<&ReportedError>,
+    agent_started: bool,
+    stderr: &str,
+) -> (FailureKind, String) {
+    let kind = classify_cli_failure(exit_code, reported, agent_started, stderr);
+    let message = reported
+        .map(|e| e.message.trim())
+        .filter(|m| !m.is_empty())
+        .unwrap_or(stderr.trim());
+    let message = match (message.is_empty(), exit_code) {
+        (false, _) => message.to_string(),
+        (true, Some(code)) => format!("CLI exited with code {code}"),
+        (true, None) => "CLI was terminated by a signal".to_string(),
+    };
+    (kind, message)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -507,8 +487,12 @@ impl AgentProvider for ClaudeCodeAdapter {
                 duration_ms,
             })
         } else {
-            let combined = format!("{stdout}\n{stderr}");
-            let kind = classify_cli_failure(code, &combined);
+            let (kind, message) = describe_failure(
+                code,
+                parsed.reported_error.as_ref(),
+                parsed.agent_started,
+                &stderr,
+            );
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
@@ -518,7 +502,7 @@ impl AgentProvider for ClaudeCodeAdapter {
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(kind),
-                error_message: Some(stderr.trim().to_string()),
+                error_message: Some(message),
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -698,14 +682,28 @@ impl AgentProvider for AntigravityAdapter {
                 changed_files: vec![],
                 test_results: None,
                 error_kind: None,
-                error_message: cut_short,
+                // Exit code 0 with an error status still goes to review, but with a warning.
+                error_message: cut_short
+                    .or_else(|| parsed.reported_error.as_ref().map(|e| e.message.clone())),
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
             })
         } else {
-            let combined = format!("{stdout}\n{stderr}");
-            let kind = classify_cli_failure(code, &combined);
+            // The result often only says that the run failed. The stderr line then has the cause.
+            let reported = parsed
+                .reported_error
+                .clone()
+                .filter(|e| e.kind().is_some())
+                .or_else(|| {
+                    stderr
+                        .lines()
+                        .rev()
+                        .find_map(ReportedError::from_agy_stderr)
+                })
+                .or_else(|| parsed.reported_error.clone());
+            let (kind, message) =
+                describe_failure(code, reported.as_ref(), parsed.agent_started, &stderr);
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
@@ -715,7 +713,7 @@ impl AgentProvider for AntigravityAdapter {
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(kind),
-                error_message: Some(stderr.trim().to_string()),
+                error_message: Some(message),
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -878,8 +876,12 @@ impl AgentProvider for CodexAdapter {
                 duration_ms,
             })
         } else {
-            let combined = format!("{stdout}\n{stderr}");
-            let kind = classify_cli_failure(code, &combined);
+            let (kind, message) = describe_failure(
+                code,
+                parsed.reported_error.as_ref(),
+                parsed.agent_started,
+                &stderr,
+            );
             Ok(AgentResult {
                 execution_id: req.execution_id,
                 provider: self.id(),
@@ -889,7 +891,7 @@ impl AgentProvider for CodexAdapter {
                 changed_files: vec![],
                 test_results: None,
                 error_kind: Some(kind),
-                error_message: Some(stderr.trim().to_string()),
+                error_message: Some(message),
                 usage_metadata,
                 provider_session_id,
                 duration_ms,
@@ -1204,22 +1206,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failure_classification_covers_rate_limit_auth_billing() {
-        assert_eq!(
-            classify_cli_failure(Some(1), "HTTP 429 rate_limit exceeded"),
-            FailureKind::RateLimit
-        );
-        assert_eq!(
-            classify_cli_failure(Some(1), "authentication_failed: please login"),
-            FailureKind::AuthError
-        );
-        assert_eq!(
-            classify_cli_failure(Some(1), "billing_error: insufficient_quota"),
-            FailureKind::BillingError
-        );
-    }
-
-    #[test]
     fn parses_agy_models_cli_output() {
         let sample = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-helium-medium\tGemini Helium (Medium)\n";
         let models = parse_agy_models_output(sample, ProviderId::Antigravity);
@@ -1293,22 +1279,29 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn agy_reports_a_run_cut_short_by_a_denied_command() {
+    #[derive(Clone, Copy, Debug)]
+    enum Cli {
+        Claude,
+        Agy,
+        Codex,
+    }
+
+    /// Runs the real adapter against a fake CLI that prints the given output and exits.
+    #[cfg(unix)]
+    async fn run_fake_cli(cli: Cli, stdout: &str, stderr: &str, exit: &str) -> AgentResult {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("steadloop-agy-{}", ExecutionId::new()));
+        let dir = std::env::temp_dir().join(format!("steadloop-fake-{}", ExecutionId::new()));
         std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("agy");
-        std::fs::write(
-            &bin,
-            r#"#!/bin/sh
-echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}}'
-"#,
-        )
-        .unwrap();
+        std::fs::write(dir.join("out"), format!("{stdout}\n")).unwrap();
+        std::fs::write(dir.join("err"), stderr).unwrap();
+        let bin = dir.join("cli");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat out\ncat err >&2\n{exit}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let adapter = AntigravityAdapter {
-            binary: bin.to_string_lossy().into_owned(),
+        let binary = bin.to_string_lossy().into_owned();
+        let adapter: Box<dyn AgentProvider> = match cli {
+            Cli::Claude => Box::new(ClaudeCodeAdapter { binary }),
+            Cli::Agy => Box::new(AntigravityAdapter { binary }),
+            Cli::Codex => Box::new(CodexAdapter { binary }),
         };
         let mut req = test_request();
         req.worktree_path = dir.clone();
@@ -1316,6 +1309,19 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actio
         let (_tx, rx) = watch::channel(false);
         let result = adapter.execute(req, rx).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_reports_a_run_cut_short_by_a_denied_command() {
+        let result = run_fake_cli(
+            Cli::Agy,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}}"#,
+            "",
+            "exit 0",
+        )
+        .await;
 
         assert_eq!(result.status, ExecutionStatus::Succeeded);
         let warning = result.error_message.unwrap();
@@ -1324,6 +1330,270 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actio
             "{warning}"
         );
         assert_eq!(result.output, warning, "raw JSON must not be the output");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_error_status_with_exit_zero_is_a_warning() {
+        let result = run_fake_cli(
+            Cli::Agy,
+            r#"{"event":"result","result":{"status":"ERROR","response":"Done","error":"stream interrupted"}}"#,
+            "",
+            "exit 0",
+        )
+        .await;
+        assert_eq!(result.status, ExecutionStatus::Succeeded);
+        assert_eq!(result.error_message.as_deref(), Some("stream interrupted"));
+    }
+
+    /// The Claude lines are trimmed from claude 2.1.358 and the Codex lines from codex-cli
+    /// 0.180.0, both run against a local server that returned each error. The agy lines follow
+    /// its headless docs and user reports, not a captured run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_failures_are_detected() {
+        let claude = |code: &str, status: &str, reason: &str, text: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"model":"<synthetic>","content":[{{"type":"text","text":"{text}"}}]}},"parent_tool_use_id":null,"error":"{code}","is_api_error_message":true,"api_error_status":{status}}}
+{{"type":"result","subtype":"success","is_error":true,"api_error_status":{status},"terminal_reason":"{reason}","result":"{text}"}}"#
+            )
+        };
+        let codex = |text: &str| {
+            format!(
+                r#"{{"type":"thread.started","thread_id":"t"}}
+{{"type":"turn.started"}}
+{{"type":"item.completed","item":{{"id":"i0","type":"agent_message","text":"Working on it."}}}}
+{{"type":"error","message":"{text}"}}
+{{"type":"turn.failed","error":{{"message":"{text}"}}}}"#
+            )
+        };
+        let agy = |error: &str| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Working on it."}}}}
+{{"event":"result","result":{{"status":"ERROR","response":"","error":"{error}"}}}}"#
+            )
+        };
+        let cases = [
+            (
+                Cli::Claude,
+                claude(
+                    "rate_limit",
+                    "429",
+                    "api_error",
+                    "API Error: Request rejected (429) · This request would exceed your account's rate limit.",
+                ),
+                FailureKind::RateLimit,
+            ),
+            (
+                Cli::Claude,
+                claude(
+                    "authentication_failed",
+                    "null",
+                    "api_error",
+                    "Not logged in · Please run /login",
+                ),
+                FailureKind::AuthError,
+            ),
+            (
+                Cli::Claude,
+                claude(
+                    "billing_error",
+                    "400",
+                    "api_error",
+                    "Credit balance is too low",
+                ),
+                FailureKind::BillingError,
+            ),
+            (
+                Cli::Claude,
+                claude(
+                    "model_not_found",
+                    "404",
+                    "api_error",
+                    "There's an issue with the selected model",
+                ),
+                FailureKind::ModelUnavailable,
+            ),
+            (
+                Cli::Claude,
+                claude(
+                    "invalid_request",
+                    "400",
+                    "prompt_too_long",
+                    "Prompt is too long",
+                ),
+                FailureKind::ContextExhausted,
+            ),
+            (
+                Cli::Claude,
+                claude(
+                    "server_error",
+                    "529",
+                    "api_error",
+                    "API Error: 529 Overloaded.",
+                ),
+                FailureKind::TransientNetwork,
+            ),
+            (
+                Cli::Codex,
+                codex(
+                    "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again later.",
+                ),
+                FailureKind::RateLimit,
+            ),
+            (
+                Cli::Codex,
+                codex(
+                    "exceeded retry limit, last status: 429 Too Many Requests. Try again later. If this keeps happening, check your provider's rate limits.",
+                ),
+                FailureKind::RateLimit,
+            ),
+            (
+                Cli::Codex,
+                codex("Quota exceeded. Check your plan and billing details."),
+                FailureKind::BillingError,
+            ),
+            (
+                Cli::Codex,
+                codex(
+                    "unexpected status 401 Unauthorized: Incorrect API key provided, url: http://127.0.0.1/v1/responses",
+                ),
+                FailureKind::AuthError,
+            ),
+            (
+                Cli::Codex,
+                codex("The model `nope` does not exist or you do not have access to it."),
+                FailureKind::ModelUnavailable,
+            ),
+            (
+                Cli::Codex,
+                codex(
+                    "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+                ),
+                FailureKind::ContextExhausted,
+            ),
+            (
+                Cli::Codex,
+                codex(
+                    "unexpected status 503 Service Unavailable: down, url: http://127.0.0.1/v1/responses",
+                ),
+                FailureKind::TransientNetwork,
+            ),
+            (
+                Cli::Agy,
+                agy(
+                    "RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
+                ),
+                FailureKind::RateLimit,
+            ),
+        ];
+        for (cli, stdout, expected) in cases {
+            let result = run_fake_cli(cli, &stdout, "", "exit 1").await;
+            assert_eq!(result.status, ExecutionStatus::Failed);
+            assert_eq!(result.error_kind, Some(expected), "{cli:?}: {stdout}");
+            let message = result.error_message.unwrap();
+            assert!(
+                stdout.contains(&message),
+                "the CLI's error is shown: {message}"
+            );
+        }
+
+        // agy's result can be vague while its stderr line has the cause.
+        let result = run_fake_cli(
+            Cli::Agy,
+            &agy("Agent execution terminated due to error"),
+            r#"AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429)","status":"RESOURCE_EXHAUSTED","error_code":429}"#,
+            "exit 1",
+        )
+        .await;
+        assert_eq!(result.error_kind, Some(FailureKind::RateLimit));
+    }
+
+    /// Every phrase that used to trigger a provider penalty, written by the agent or its tools.
+    #[cfg(unix)]
+    const TRICKY: &str = "Fixed the 429 rate limit retry, unauthorized login, billing_error, \
+        subscription, insufficient_quota, model_not_found, context length and dns network code. \
+        API Error: status 429, usage limit, not logged in";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_text_never_blames_the_provider() {
+        let runs = [
+            (
+                Cli::Claude,
+                format!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{TRICKY}"}},{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"echo '{TRICKY}'"}}}}]}},"parent_tool_use_id":null}}
+{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"{TRICKY}"}}]}}}}"#
+                ),
+                format!(
+                    r#"{{"type":"result","subtype":"success","is_error":true,"api_error_status":null,"result":"{TRICKY}"}}"#
+                ),
+            ),
+            (
+                Cli::Codex,
+                format!(
+                    r#"{{"type":"item.completed","item":{{"id":"i0","type":"agent_message","text":"{TRICKY}"}}}}
+{{"type":"item.completed","item":{{"id":"i1","type":"command_execution","command":"{TRICKY}","aggregated_output":"{TRICKY}","exit_code":1}}}}"#
+                ),
+                r#"{"type":"turn.failed","error":{"message":"turn aborted"}}"#.to_string(),
+            ),
+            (
+                Cli::Agy,
+                format!(
+                    r#"{{"event":"step_update","step_update":{{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"{TRICKY}"}}}}
+{{"event":"step_update","step_update":{{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{{"parameters":{{"CommandLine":"{TRICKY}"}},"error":{{"type":"TOOL_ERROR","message":"{TRICKY}"}}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"event":"result","result":{{"status":"ERROR","response":"{TRICKY}","error":"The run was aborted"}}}}"#
+                ),
+            ),
+        ];
+        for (cli, activity, end) in runs {
+            // With a final error event, and with the CLI stopping before it could send one.
+            for stdout in [format!("{activity}\n{end}"), activity] {
+                for (exit, expected) in [
+                    ("exit 1", FailureKind::ToolOrTaskFailure),
+                    ("kill -9 $$", FailureKind::CliCrash),
+                ] {
+                    let result = run_fake_cli(cli, &stdout, TRICKY, exit).await;
+                    assert_eq!(
+                        result.error_kind,
+                        Some(expected),
+                        "{cli:?} {exit}: {stdout}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn errors_the_run_recovered_from_are_forgotten() {
+        let claude = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"API Error"}]},"parent_tool_use_id":null,"error":"rate_limit","api_error_status":429}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Back to work"}]},"parent_tool_use_id":null}
+{"type":"assistant","message":{"content":[{"type":"text","text":"API Error"}]},"parent_tool_use_id":"subagent","error":"rate_limit","api_error_status":429}
+{"type":"result","subtype":"error_max_turns","is_error":true}"#;
+        let codex = r#"{"type":"error","message":"Reconnecting... last status: 429 Too Many Requests"}
+{"type":"item.completed","item":{"id":"i0","type":"agent_message","text":"Back to work"}}"#;
+        for (cli, stdout) in [(Cli::Claude, claude), (Cli::Codex, codex)] {
+            let result = run_fake_cli(cli, stdout, "", "exit 1").await;
+            assert_eq!(
+                result.error_kind,
+                Some(FailureKind::ToolOrTaskFailure),
+                "{cli:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failure_without_any_message_names_the_exit_code() {
+        let result = run_fake_cli(Cli::Claude, "", "", "exit 7").await;
+        assert_eq!(result.error_kind, Some(FailureKind::ToolOrTaskFailure));
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("CLI exited with code 7")
+        );
     }
 
     #[test]

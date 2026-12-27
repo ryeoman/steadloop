@@ -814,7 +814,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_secs(10)).await;
                     } else {
                         let _ = sock
-                            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
                     }
                 });
@@ -907,7 +907,7 @@ mod tests {
                         });
                         let json = snap.to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             json.len(),
                             json
                         );
@@ -973,12 +973,12 @@ mod tests {
                     } else if req.starts_with("GET /sync/snapshot") {
                         let _ = sock
                             .write_all(
-                                b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 4\r\n\r\nfail",
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail",
                             )
                             .await;
                     } else if req.starts_with("GET /health") {
                         let _ = sock
-                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                             .await;
                     }
                 });
@@ -1032,11 +1032,11 @@ mod tests {
                     if req.starts_with("GET /health") {
                         if flag.load(std::sync::atomic::Ordering::SeqCst) {
                             let _ = sock
-                                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                                 .await;
                         } else {
                             let _ = sock
-                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
                         }
                     } else if flag.load(std::sync::atomic::Ordering::SeqCst)
@@ -1069,7 +1069,7 @@ mod tests {
                         });
                         let json = snap.to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             json.len(),
                             json
                         );
@@ -1077,7 +1077,7 @@ mod tests {
                     } else {
                         let _ = sock
                             .write_all(
-                                b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             )
                             .await;
                     }
@@ -1184,7 +1184,7 @@ mod tests {
                         });
                         let json = snap.to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             json.len(),
                             json
                         );
@@ -1240,11 +1240,11 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf);
                     if req.starts_with("GET /health") {
                         let _ = sock
-                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                             .await;
                     } else {
                         let _ = sock
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
                     }
                 });
