@@ -8,11 +8,14 @@ import {
   FileCode2,
   FileText,
   GitBranch,
+  GitMerge,
   History,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Terminal,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -21,6 +24,9 @@ import type {
   BlockedReason,
   Checkpoint,
   ExecutionRecord,
+  IntegrationCheck,
+  IntegrationResult,
+  IntegrationStrategy,
   LiveSessionSnapshot,
   ProviderHealthRecord,
   StreamMode,
@@ -148,6 +154,17 @@ export function TaskInspector({
   const [actionBusy, setActionBusy] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [switchReason, setSwitchReason] = useState("");
+  const [integrationCheck, setIntegrationCheck] =
+    useState<IntegrationCheck | null>(null);
+  const [integrationLoading, setIntegrationLoading] = useState(false);
+  const [integrationStrategy, setIntegrationStrategy] =
+    useState<IntegrationStrategy>("merge_no_ff");
+  const [approveOnSuccess, setApproveOnSuccess] = useState(true);
+  const [commitMessage, setCommitMessage] = useState("");
+  const [integrationResult, setIntegrationResult] =
+    useState<IntegrationResult | null>(null);
+  const [copiedPatch, setCopiedPatch] = useState(false);
+  const [deleteBranchOnCleanup, setDeleteBranchOnCleanup] = useState(true);
 
   const maxKnownSeqRef = useRef<Map<string, number>>(new Map());
   const diffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -156,6 +173,12 @@ export function TaskInspector({
 
   const activeTaskId = task?.id ?? null;
   const isLiveStream = streamMode === "live";
+  const effectiveTask = detail?.task ?? task;
+  const canShowIntegration = Boolean(
+    effectiveTask?.worktree_path &&
+      (effectiveTask.state === "REVIEW_REQUIRED" ||
+        effectiveTask.state === "COMPLETED"),
+  );
 
   useEffect(() => {
     if (initialTab) {
@@ -178,8 +201,42 @@ export function TaskInspector({
     setDetail(null);
     setSwitchOpen(false);
     setSwitchReason("");
+    setIntegrationCheck(null);
+    setIntegrationLoading(false);
+    setIntegrationStrategy("merge_no_ff");
+    setApproveOnSuccess(true);
+    setCommitMessage(task?.title ? `feat: ${task.title}` : "");
+    setIntegrationResult(null);
+    setCopiedPatch(false);
+    setDeleteBranchOnCleanup(true);
     lastToolSeqRef.current = 0;
   }, [activeTaskId]);
+
+  const loadIntegrationCheck = useCallback(
+    async (taskId: string) => {
+      setIntegrationLoading(true);
+      try {
+        const check = await api.getTaskIntegrationCheck(taskId);
+        setIntegrationCheck(check);
+      } catch (e) {
+        onError(String(e));
+      } finally {
+        setIntegrationLoading(false);
+      }
+    },
+    [onError],
+  );
+
+  useEffect(() => {
+    if (tab !== "diff" || !activeTaskId || !canShowIntegration) return;
+    void loadIntegrationCheck(activeTaskId);
+  }, [
+    tab,
+    activeTaskId,
+    canShowIntegration,
+    effectiveTask?.updated_at,
+    loadIntegrationCheck,
+  ]);
 
   const scheduleDiffRefresh = useCallback((taskId: string) => {
     if (diffTimerRef.current) clearTimeout(diffTimerRef.current);
@@ -841,6 +898,448 @@ export function TaskInspector({
 
         {tab === "diff" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {currentTask.worktree_path &&
+              (currentTask.state === "REVIEW_REQUIRED" ||
+                currentTask.state === "COMPLETED") && (() => {
+                const canMergeWithDirtyWorktree = Boolean(
+                  integrationCheck &&
+                    integrationCheck.worktree_dirty &&
+                    !integrationCheck.repo_dirty &&
+                    !integrationCheck.has_conflicts &&
+                    commitMessage.trim().length > 0,
+                );
+                const integrateDisabled =
+                  actionBusy ||
+                  integrationLoading ||
+                  !integrationCheck ||
+                  (integrationStrategy !== "export_patch" &&
+                    !integrationCheck.can_merge &&
+                    !canMergeWithDirtyWorktree);
+
+                return (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                      padding: "12px 14px",
+                      background: "var(--bg-surface)",
+                      borderRadius: 8,
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <GitMerge
+                          size={14}
+                          style={{ color: "var(--accent-text)" }}
+                        />
+                        <span style={{ fontWeight: 700, fontSize: 13 }}>
+                          Guided Integration
+                        </span>
+                        {integrationCheck && (
+                          <>
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                background: "var(--bg-panel)",
+                                border: "1px solid var(--border-default)",
+                                borderRadius: 5,
+                                padding: "2px 7px",
+                              }}
+                            >
+                              {integrationCheck.base_branch} ←{" "}
+                              {integrationCheck.task_branch}
+                            </span>
+                            <span
+                              className="badge"
+                              style={{
+                                background: "var(--green-soft)",
+                                color: "var(--green)",
+                              }}
+                            >
+                              +{integrationCheck.ahead_count}
+                            </span>
+                            <span
+                              className="badge"
+                              style={{
+                                background:
+                                  integrationCheck.behind_count > 0
+                                    ? "var(--amber-soft)"
+                                    : "var(--bg-panel)",
+                                color:
+                                  integrationCheck.behind_count > 0
+                                    ? "var(--amber)"
+                                    : "var(--text-muted)",
+                              }}
+                            >
+                              -{integrationCheck.behind_count}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <button
+                        className="btn"
+                        disabled={integrationLoading || actionBusy}
+                        onClick={() => void loadIntegrationCheck(currentTask.id)}
+                      >
+                        <RefreshCw size={12} />
+                        {integrationLoading ? "Checking..." : "Refresh"}
+                      </button>
+                    </div>
+
+                    {integrationCheck && integrationCheck.warnings.length > 0 && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          padding: "8px 10px",
+                          borderRadius: 6,
+                          background:
+                            integrationCheck.has_conflicts ||
+                            integrationCheck.repo_dirty
+                              ? "var(--red-soft)"
+                              : "var(--amber-soft)",
+                          color:
+                            integrationCheck.has_conflicts ||
+                            integrationCheck.repo_dirty
+                              ? "var(--red)"
+                              : "var(--amber)",
+                          fontSize: 12,
+                        }}
+                      >
+                        {integrationCheck.warnings.map((w, idx) => (
+                          <div
+                            key={idx}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                            <span>{w}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 10,
+                      }}
+                    >
+                      <select
+                        aria-label="Integration strategy"
+                        value={integrationStrategy}
+                        disabled={actionBusy}
+                        onChange={(e) =>
+                          setIntegrationStrategy(
+                            e.target.value as IntegrationStrategy,
+                          )
+                        }
+                        style={{
+                          background: "var(--bg-input)",
+                          border: "1px solid var(--border-default)",
+                          borderRadius: 6,
+                          padding: "6px 10px",
+                          fontSize: 12,
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <option value="merge_no_ff">Merge Commit</option>
+                        <option value="merge_ff_only">
+                          Fast-Forward Merge
+                        </option>
+                        <option value="export_patch">Export Patch</option>
+                      </select>
+
+                      {currentTask.state === "REVIEW_REQUIRED" &&
+                        integrationStrategy !== "export_patch" && (
+                          <label
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 12,
+                              color: "var(--text-secondary)",
+                              cursor: "pointer",
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={approveOnSuccess}
+                              disabled={actionBusy}
+                              onChange={(e) =>
+                                setApproveOnSuccess(e.target.checked)
+                              }
+                            />
+                            Approve &amp; Complete after merge
+                          </label>
+                        )}
+
+                      <button
+                        className="btn btn-primary"
+                        disabled={integrateDisabled}
+                        onClick={() =>
+                          void runAction(async () => {
+                            const msg =
+                              integrationCheck?.worktree_dirty &&
+                              integrationStrategy !== "export_patch"
+                                ? commitMessage.trim() || null
+                                : null;
+                            const res = await api.integrateTask(
+                              currentTask.id,
+                              integrationStrategy,
+                              currentTask.state === "REVIEW_REQUIRED" &&
+                                integrationStrategy !== "export_patch"
+                                ? approveOnSuccess
+                                : false,
+                              msg,
+                            );
+                            setIntegrationResult(res);
+                            setCopiedPatch(false);
+                            await loadIntegrationCheck(currentTask.id);
+                          })
+                        }
+                      >
+                        <GitMerge size={12} />
+                        Integrate
+                      </button>
+                    </div>
+
+                    {integrationCheck?.worktree_dirty &&
+                      integrationStrategy !== "export_patch" && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <label
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            Commit message for uncommitted worktree changes
+                          </label>
+                          <input
+                            type="text"
+                            value={commitMessage}
+                            disabled={actionBusy}
+                            placeholder={`feat: ${currentTask.title}`}
+                            onChange={(e) => setCommitMessage(e.target.value)}
+                            style={{
+                              width: "100%",
+                              background: "var(--bg-input)",
+                              border: "1px solid var(--border-default)",
+                              borderRadius: 6,
+                              padding: "6px 10px",
+                              fontSize: 12,
+                              color: "var(--text-primary)",
+                            }}
+                          />
+                        </div>
+                      )}
+
+                    {integrationResult && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          padding: "8px 10px",
+                          borderRadius: 6,
+                          background: "var(--green-soft)",
+                          color: "var(--green)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span>
+                            {integrationResult.message}
+                            {integrationResult.commit_sha && (
+                              <span
+                                className="mono"
+                                style={{ marginLeft: 8, fontSize: 11 }}
+                              >
+                                ({integrationResult.commit_sha.slice(0, 8)})
+                              </span>
+                            )}
+                          </span>
+                          {integrationResult.patch && (
+                            <button
+                              className="btn"
+                              onClick={async () => {
+                                if (!integrationResult.patch) return;
+                                await navigator.clipboard.writeText(
+                                  integrationResult.patch,
+                                );
+                                setCopiedPatch(true);
+                                setTimeout(() => setCopiedPatch(false), 1500);
+                              }}
+                            >
+                              {copiedPatch ? (
+                                <Check size={12} />
+                              ) : (
+                                <Copy size={12} />
+                              )}
+                              {copiedPatch ? "Copied" : "Copy Patch"}
+                            </button>
+                          )}
+                        </div>
+                        {integrationResult.patch && (
+                          <pre
+                            className="mono"
+                            style={{
+                              margin: 0,
+                              maxHeight: 200,
+                              overflow: "auto",
+                              background: "var(--bg-code)",
+                              color: "var(--text-secondary)",
+                              border: "1px solid var(--border-subtle)",
+                              borderRadius: 6,
+                              padding: 10,
+                              fontSize: 11,
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                            }}
+                          >
+                            {integrationResult.patch}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+            {(currentTask.state === "COMPLETED" ||
+              currentTask.state === "FAILED" ||
+              currentTask.state === "CANCELLED") &&
+              currentTask.worktree_path && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                    padding: "10px 12px",
+                    background: "var(--bg-surface)",
+                    borderRadius: 8,
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Trash2
+                      size={13}
+                      style={{ color: "var(--text-secondary)", flexShrink: 0 }}
+                    />
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>
+                      Worktree Cleanup
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        maxWidth: 320,
+                      }}
+                    >
+                      {currentTask.worktree_path}
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={deleteBranchOnCleanup}
+                        disabled={actionBusy}
+                        onChange={(e) =>
+                          setDeleteBranchOnCleanup(e.target.checked)
+                        }
+                      />
+                      Delete branch
+                    </label>
+                    <button
+                      className="btn btn-danger"
+                      disabled={actionBusy}
+                      onClick={() =>
+                        void runAction(async () => {
+                          const res = await api.cleanupTaskWorktree(
+                            currentTask.id,
+                            deleteBranchOnCleanup,
+                          );
+                          if (res.removed_worktree) {
+                            setIntegrationCheck(null);
+                          }
+                        })
+                      }
+                    >
+                      <Trash2 size={12} />
+                      Clean Up Worktree
+                    </button>
+                  </div>
+                </div>
+              )}
+
             {diff && diff.changed_files.length > 0 && (
               <div
                 style={{

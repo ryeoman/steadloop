@@ -5,6 +5,9 @@ import type {
   EnsureDaemonResult,
   ExecutionRecord,
   GitDirInfo,
+  IntegrationCheck,
+  IntegrationResult,
+  IntegrationStrategy,
   LiveSessionSnapshot,
   ProjectRecord,
   ProviderHealthRecord,
@@ -15,6 +18,7 @@ import type {
   TaskRecord,
   TaskSpec,
   UpdateInfo,
+  WorktreeCleanupResult,
   WorktreeDiff,
 } from "../types/steadloop";
 
@@ -70,6 +74,25 @@ export const api = {
   resumeTask: (id: string) => invoke<TaskRecord>("resume_task", { id }),
   cancelTask: (id: string) => invoke<TaskRecord>("cancel_task", { id }),
   approveTask: (id: string) => invoke<TaskRecord>("approve_task", { id }),
+  getTaskIntegrationCheck: (id: string) =>
+    invoke<IntegrationCheck>("get_task_integration_check", { id }),
+  integrateTask: (
+    id: string,
+    strategy: IntegrationStrategy,
+    approveOnSuccess: boolean,
+    commitMessage?: string | null,
+  ) =>
+    invoke<IntegrationResult>("integrate_task", {
+      id,
+      strategy,
+      approveOnSuccess,
+      commitMessage: commitMessage ?? null,
+    }),
+  cleanupTaskWorktree: (id: string, deleteBranch: boolean) =>
+    invoke<WorktreeCleanupResult>("cleanup_task_worktree", {
+      id,
+      deleteBranch,
+    }),
   requestChanges: (id: string, feedback: string) =>
     invoke<TaskRecord>("request_changes", { id, feedback }),
   followUpTask: (id: string, message: string) =>
