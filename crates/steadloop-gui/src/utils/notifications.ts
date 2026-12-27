@@ -73,9 +73,11 @@ function formatNotificationContent(task: TaskRecord): {
   if (task.state === "REVIEW_REQUIRED") {
     return {
       title: `Ready for Review: ${task.title}`,
-      body: task.branch_name
-        ? `Branch ${task.branch_name} is awaiting your review.`
-        : "Task finished and is awaiting your review.",
+      body: task.last_error
+        ? `Check before approving: ${task.last_error}`
+        : task.branch_name
+          ? `Branch ${task.branch_name} is awaiting your review.`
+          : "Task finished and is awaiting your review.",
     };
   }
   if (task.state === "FAILED") {

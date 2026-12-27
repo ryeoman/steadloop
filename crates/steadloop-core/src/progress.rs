@@ -216,6 +216,38 @@ impl Session {
     }
 }
 
+/// Says which acceptance criteria the agents did not confirm, for the person who reviews the task.
+pub fn unconfirmed_criteria_note(criteria: &[CriterionProgress]) -> Option<String> {
+    let numbers = |state: CriterionState| {
+        let found: Vec<String> = criteria
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.state == state)
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+        (!found.is_empty()).then(|| found.join(", "))
+    };
+    let parts: Vec<String> = [
+        (CriterionState::NotMet, "reported as not met"),
+        (CriterionState::Unreported, "not reported"),
+    ]
+    .into_iter()
+    .filter_map(|(state, label)| Some(format!("{label}: {}", numbers(state)?)))
+    .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let met = criteria
+        .iter()
+        .filter(|c| c.state == CriterionState::Met)
+        .count();
+    Some(format!(
+        "The agent confirmed {met} of {} acceptance criteria ({}).",
+        criteria.len(),
+        parts.join("; ")
+    ))
+}
+
 fn unreported(criteria: &[String]) -> Vec<CriterionProgress> {
     criteria
         .iter()
@@ -718,6 +750,24 @@ mod tests {
         );
         assert_eq!(p.completed_steps, ["wrote part 1"]);
         assert_eq!(p.last_message.as_deref(), Some("Part 2 comes next."));
+    }
+
+    #[test]
+    fn criteria_that_were_not_confirmed_are_named() {
+        let mut criteria = unreported(&["a".into(), "b".into(), "c".into(), "d".into()]);
+        criteria[0].state = CriterionState::Met;
+        criteria[1].state = CriterionState::NotMet;
+        criteria[2].state = CriterionState::NotMet;
+        assert_eq!(
+            unconfirmed_criteria_note(&criteria).unwrap(),
+            "The agent confirmed 1 of 4 acceptance criteria (reported as not met: 2, 3; not \
+             reported: 4)."
+        );
+        for c in &mut criteria {
+            c.state = CriterionState::Met;
+        }
+        assert_eq!(unconfirmed_criteria_note(&criteria), None);
+        assert_eq!(unconfirmed_criteria_note(&[]), None);
     }
 
     #[test]

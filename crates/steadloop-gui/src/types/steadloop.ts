@@ -280,6 +280,7 @@ export interface TaskDetailResponse {
   latest_checkpoint: Checkpoint | null;
   worktree_snapshot: WorktreeSnapshot | null;
   live_session: LiveSessionSnapshot | null;
+  progress?: CheckpointProgress | null;
 }
 
 export interface TaskLogsResponse {

@@ -21,10 +21,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 pub use steadloop_core::TaskConflictInfo;
 use steadloop_core::{
-    AgentEvent, Checkpoint, ExecutionRecord, IntegrationCheck, IntegrationResult,
-    IntegrationStrategy, LiveSessionSnapshot, ProjectRecord, ProviderHealthRecord, ProviderId,
-    Result, ResyncReason, ResyncRequired, SteadloopError, StreamEnvelope, SyncSnapshot, TaskId,
-    TaskRecord, TaskSpec, TaskState, UpdateInfo, WorktreeCleanupResult,
+    AgentEvent, Checkpoint, CheckpointProgress, ExecutionRecord, IntegrationCheck,
+    IntegrationResult, IntegrationStrategy, LiveSessionSnapshot, ProjectRecord,
+    ProviderHealthRecord, ProviderId, Result, ResyncReason, ResyncRequired, SteadloopError,
+    StreamEnvelope, SyncSnapshot, TaskId, TaskRecord, TaskSpec, TaskState, UpdateInfo,
+    WorktreeCleanupResult,
 };
 use steadloop_runtime::RuntimeEngine;
 use steadloop_worktree::{WorktreeDiff, WorktreeSnapshot};
@@ -54,6 +55,9 @@ pub struct TaskDetailResponse {
     pub worktree_snapshot: Option<WorktreeSnapshot>,
     #[serde(default)]
     pub live_session: Option<LiveSessionSnapshot>,
+    /// What the agents reported, once the task waits for review.
+    #[serde(default)]
+    pub progress: Option<CheckpointProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,7 +374,13 @@ async fn handle_get_task(
         .as_ref()
         .and_then(|p| state.engine.worktrees.inspect_worktree(p).ok());
     let live_session = state.engine.get_live_session(&tid).await;
+    let progress = if task.state == TaskState::ReviewRequired {
+        Some(state.engine.collect_progress(&task).map_err(map_err)?)
+    } else {
+        None
+    };
     Ok(Json(TaskDetailResponse {
+        progress,
         task,
         latest_checkpoint,
         worktree_snapshot,
