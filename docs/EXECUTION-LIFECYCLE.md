@@ -60,7 +60,7 @@ Steadloop tracks each provider's availability independently in SQLite so outages
 | `DEGRADED` | Experiencing intermittent transient errors; deprioritized behind healthy providers. |
 | `RATE_LIMITED` | Subscription quota/rate limit hit; placed in cooldown (`cooldown_until`, respecting `Retry-After` if present, otherwise exponential backoff). |
 | `AUTH_REQUIRED` | Authentication failed or expired; excluded from routing until user re-authenticates and `health` check passes. |
-| `UNAVAILABLE` | CLI missing, disabled manually, or persistently unreachable. |
+| `UNAVAILABLE` | CLI missing, disabled manually, or out of credits. A missing CLI becomes available again at the next health check that finds it; see [Finding the agent CLIs](USAGE.md#finding-the-agent-clis). |
 | `UNKNOWN` | Initial state before first health probe. |
 
 Cooldowns are bounded and re-checked automatically once `cooldown_until` expires, preventing repeated hammering of exhausted providers.
