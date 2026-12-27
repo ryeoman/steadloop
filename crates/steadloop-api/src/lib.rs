@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 pub use steadloop_core::TaskConflictInfo;
 use steadloop_core::{
-    AgentEvent, Checkpoint, CheckpointProgress, ExecutionRecord, IntegrationCheck,
+    AgentEvent, CheckRun, Checkpoint, CheckpointProgress, ExecutionRecord, IntegrationCheck,
     IntegrationResult, IntegrationStrategy, LiveSessionSnapshot, ProjectRecord,
     ProviderHealthRecord, ProviderId, Result, ResyncReason, ResyncRequired, SteadloopError,
     StreamEnvelope, SyncSnapshot, TaskId, TaskRecord, TaskSpec, TaskState, UpdateInfo,
@@ -58,6 +58,12 @@ pub struct TaskDetailResponse {
     /// What the agents reported, once the task waits for review.
     #[serde(default)]
     pub progress: Option<CheckpointProgress>,
+    /// The project's check command, which Steadloop runs itself after an agent finishes.
+    #[serde(default)]
+    pub check_command: Option<String>,
+    /// How that command ended for the work now waiting for review. `None` if it did not run.
+    #[serde(default)]
+    pub check: Option<CheckRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +145,15 @@ pub struct SetRunCommandRequest {
     pub run_command: Option<String>,
 }
 
+/// Leave a command out to keep it, or send it blank to remove it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetProjectChecksRequest {
+    #[serde(default)]
+    pub setup_command: Option<String>,
+    #[serde(default)]
+    pub check_command: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HandoffTaskRequest {
     #[serde(alias = "target_provider")]
@@ -201,6 +216,7 @@ pub fn build_router(state: ApiState) -> Router {
             "/projects/{id}/run-command",
             post(handle_set_project_run_command),
         )
+        .route("/projects/{id}/checks", post(handle_set_project_checks))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -379,8 +395,20 @@ async fn handle_get_task(
     } else {
         None
     };
+    let check = progress
+        .as_ref()
+        .and_then(|p| p.last_check.clone())
+        .filter(|run| run.attempt_number == task.attempt_count);
+    let check_command = state
+        .engine
+        .storage
+        .project_for_repo(&task.repo_path)
+        .map_err(map_err)?
+        .and_then(|p| p.check_command);
     Ok(Json(TaskDetailResponse {
         progress,
+        check_command,
+        check,
         task,
         latest_checkpoint,
         worktree_snapshot,
@@ -758,6 +786,22 @@ async fn handle_set_project_run_command(
     let proj = state
         .engine
         .set_project_run_command(&id, req.run_command.as_deref())
+        .map_err(map_err)?;
+    Ok(Json(proj))
+}
+
+async fn handle_set_project_checks(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetProjectChecksRequest>,
+) -> std::result::Result<Json<ProjectRecord>, (StatusCode, String)> {
+    let proj = state
+        .engine
+        .set_project_checks(
+            &id,
+            req.setup_command.as_deref(),
+            req.check_command.as_deref(),
+        )
         .map_err(map_err)?;
     Ok(Json(proj))
 }
@@ -1189,6 +1233,14 @@ impl ApiClient {
             },
         )
         .await
+    }
+
+    pub async fn set_project_checks(
+        &self,
+        id: &str,
+        req: &SetProjectChecksRequest,
+    ) -> Result<ProjectRecord> {
+        self.post_json(&format!("/projects/{id}/checks"), req).await
     }
 
     pub async fn remove_project(&self, id: &str) -> Result<serde_json::Value> {

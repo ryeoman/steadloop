@@ -30,11 +30,11 @@ import type {
   LiveSessionSnapshot,
   ProviderHealthRecord,
   StreamMode,
-  CriterionProgress,
   TaskDetailResponse,
   TaskRecord,
   WorktreeDiff,
 } from "../types/steadloop";
+import { ReviewEvidence, criterionLabel } from "./ReviewEvidence";
 import { SessionTimeline } from "./SessionTimeline";
 import {
   formatStateLabel,
@@ -65,12 +65,9 @@ function formatBlockedReason(reason: BlockedReason): string {
       return "Missing worktree";
     case "no_changes":
       return "No files changed";
+    case "setup_failed":
+      return "Setup command failed";
   }
-}
-
-function criterionLabel(c: CriterionProgress): string {
-  if (c.state === "met") return "Reported met";
-  return c.state === "not_met" ? "Reported not met" : "Not reported";
 }
 
 interface TaskInspectorProps {
@@ -874,6 +871,10 @@ export function TaskInspector({
             <AlertTriangle size={14} style={{ flexShrink: 0 }} />
             <span>{currentTask.last_error}</span>
           </div>
+        )}
+
+        {detail && currentTask.state === "REVIEW_REQUIRED" && detail.progress && (
+          <ReviewEvidence key={currentTask.id} detail={detail} />
         )}
       </header>
 
