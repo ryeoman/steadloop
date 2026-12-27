@@ -74,7 +74,7 @@ pub fn check_recursion_guard(req: &ExecutionRequest) -> Result<()> {
 
 pub fn apply_billing_and_recursion_env(cmd: &mut Command, req: &ExecutionRequest) {
     cmd.env(
-        "STEADLOOP_DELEGATION_DEPTH",
+        steadloop_core::DELEGATION_DEPTH_ENV,
         (req.delegation_depth + 1).to_string(),
     );
     if !req.billing_policy.allow_api_fallback {

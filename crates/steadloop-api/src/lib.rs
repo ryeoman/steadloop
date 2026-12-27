@@ -908,6 +908,7 @@ pub struct ApiClient {
     base_url: String,
     token: String,
     http: reqwest::Client,
+    inside_agent: bool,
 }
 
 impl ApiClient {
@@ -921,7 +922,25 @@ impl ApiClient {
             base_url,
             token: token.into(),
             http: reqwest::Client::new(),
+            inside_agent: false,
         }
+    }
+
+    /// Marks a client that an agent working on a Steadloop task is using. It can read and stop
+    /// tasks, but not start them, so agents can't set off an endless chain of tasks.
+    pub fn inside_agent(mut self, inside_agent: bool) -> Self {
+        self.inside_agent = inside_agent;
+        self
+    }
+
+    fn check_may_start_tasks(&self) -> Result<()> {
+        if self.inside_agent {
+            return Err(SteadloopError::Conflict(
+                "an agent that is working on a Steadloop task can't start or resume tasks"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn reload_token(&mut self, token: String) {
@@ -987,6 +1006,7 @@ impl ApiClient {
     }
 
     pub async fn submit_task(&self, spec: &TaskSpec) -> Result<TaskRecord> {
+        self.check_may_start_tasks()?;
         self.post_json("/tasks", spec).await
     }
 
@@ -999,6 +1019,7 @@ impl ApiClient {
     }
 
     pub async fn resume_task(&self, id: &str) -> Result<TaskRecord> {
+        self.check_may_start_tasks()?;
         self.post_empty(&format!("/tasks/{id}/resume")).await
     }
 
@@ -1016,6 +1037,7 @@ impl ApiClient {
         target: Option<&str>,
         reason: Option<&str>,
     ) -> Result<TaskRecord> {
+        self.check_may_start_tasks()?;
         self.post_json(
             &format!("/tasks/{id}/handoff"),
             &HandoffTaskRequest {
@@ -1381,6 +1403,22 @@ mod tests {
             acceptance_criteria: vec![],
             depends_on: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_read_tasks_but_not_start_them() {
+        let (addr, engine) = spawn_test_server().await;
+        let task = engine.submit_task(&sample_spec()).unwrap();
+        let client = ApiClient::new(&addr, "test-token").inside_agent(true);
+
+        for refused in [
+            client.submit_task(&sample_spec()).await,
+            client.resume_task(task.id.as_str()).await,
+            client.handoff_task(task.id.as_str(), None, None).await,
+        ] {
+            assert!(matches!(refused, Err(SteadloopError::Conflict(_))));
+        }
+        assert_eq!(client.list_tasks().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
