@@ -280,8 +280,7 @@ enum McpAction {
     Serve,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -291,6 +290,21 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if matches!(
+        cli.command,
+        Commands::Daemon {
+            action: DaemonAction::Run
+        }
+    ) && let Some(path) = steadloop_providers::shell_path::daemon_path()
+    {
+        // SAFETY: the async runtime hasn't started, so no other thread uses the environment.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+
+    tokio::runtime::Runtime::new()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let cfg = SteadloopConfig::load_or_default()?;
 
     match cli.command {
@@ -475,7 +489,8 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
                 .stdout(log_file)
                 .stderr(err_file)
                 .spawn()?;
-            for _ in 0..20 {
+            // The daemon may first spend up to 5 seconds asking the user's shell for its PATH.
+            for _ in 0..100 {
                 if client.health().await {
                     print_out(&serde_json::json!({"status": "started"}), json_out, || {
                         println!("steadloopd started on {}", cfg.api_bind);

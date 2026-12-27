@@ -60,7 +60,7 @@ Steadloop tracks each provider's availability independently in SQLite so outages
 | `DEGRADED` | Experiencing intermittent transient errors; deprioritized behind healthy providers. |
 | `RATE_LIMITED` | Subscription quota/rate limit hit; placed in cooldown until the time the CLI gave for the reset, or for `rate_limit_cooldown_secs` (5 minutes by default) if it gave none. A cooldown lasts at least 30 seconds. |
 | `AUTH_REQUIRED` | Authentication failed or expired; excluded from routing until user re-authenticates and `health` check passes. |
-| `UNAVAILABLE` | CLI missing, disabled manually, or persistently unreachable. |
+| `UNAVAILABLE` | CLI missing, disabled manually, or out of credits. A missing CLI becomes available again at the next health check that finds it; see [Finding the agent CLIs](USAGE.md#finding-the-agent-clis). |
 | `UNKNOWN` | Initial state before first health probe. |
 
 The reset time comes from Claude Code's `rate_limit_event`, or from the error message of Codex and Antigravity. Times that have passed or are more than 31 days away are ignored. If a limit ends early, for example after buying credits, reset the provider's health to use it at once.

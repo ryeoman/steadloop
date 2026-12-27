@@ -1,5 +1,6 @@
 pub mod failure;
 pub mod project_command;
+pub mod shell_path;
 pub mod stream_parsers;
 
 use async_trait::async_trait;

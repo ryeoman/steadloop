@@ -222,6 +222,8 @@ impl RuntimeEngine {
                         fresh.authenticated = false;
                         fresh.last_error = existing.last_error.clone();
                     } else if existing.state == ProviderState::Unavailable
+                        // A CLI that was missing counts as available once it is found.
+                        && existing.installed
                         && existing
                             .last_error
                             .as_deref()
@@ -2472,6 +2474,8 @@ impl RuntimeEngine {
             }
             FailureKind::BillingError => {
                 h.state = ProviderState::Unavailable;
+                // The CLI answered, so this isn't a missing CLI, which clears once it is found.
+                h.installed = true;
             }
             FailureKind::TransientNetwork | FailureKind::CliCrash => {
                 h.state = ProviderState::Degraded;
@@ -3293,6 +3297,25 @@ mod tests {
             .unwrap();
         assert_eq!(claude_after.state, ProviderState::Available);
         assert_eq!(claude_after.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn refresh_provider_health_recovers_once_a_missing_cli_is_found() {
+        let engine = test_engine_with_mock_provider(ProviderId::ClaudeCode);
+        engine
+            .storage
+            .upsert_provider_health(&ProviderHealthRecord {
+                state: ProviderState::Unavailable,
+                installed: false,
+                last_error: Some("claude CLI not found in PATH".to_string()),
+                ..ProviderHealthRecord::unknown(ProviderId::ClaudeCode)
+            })
+            .unwrap();
+
+        let refreshed = engine.refresh_provider_health().await.unwrap();
+        assert_eq!(refreshed[0].state, ProviderState::Available);
+        assert!(refreshed[0].installed);
+        assert_eq!(refreshed[0].last_error, None);
     }
 
     #[tokio::test]
