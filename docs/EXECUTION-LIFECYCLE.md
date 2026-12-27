@@ -110,7 +110,7 @@ An agent that hits a limit cannot be asked for a summary, so `progress` is worke
 
 - `completed_steps` and `criteria` come from notes that the prompt asks every agent to write as it works: `STEADLOOP DONE: <step>`, `STEADLOOP CRITERION <number> MET: <how checked>` and `STEADLOOP CRITERION <number> NOT MET: <what is missing>`. They are the agent's claims, and the next agent is told so. A follow-up from the user resets the criteria to `unreported`.
   When a task reaches `REVIEW_REQUIRED`, `last_error` names the criteria that were not reported as met, and the task's details list every criterion with its status.
-- `last_test_results` holds the last run of each distinct test command (at most five) with its outcome, its totals if the runner's output was recognized, and `edited_since` if an agent edited files with an edit tool afterwards. Edits made through shell commands are not detected.
+- `last_test_results` holds the last run of each distinct test command (at most five) with its outcome, its totals if the runner's output was recognized (a run without any tests is `unknown`, not `passed`), and `edited_since` if an agent edited files with an edit tool afterwards. Edits made through shell commands are not detected.
 - `last_message` is the end of the last working agent's reply.
 
 ### Mid-Task Failover Walkthrough (Claude -> Antigravity)

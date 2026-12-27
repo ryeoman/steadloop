@@ -62,6 +62,40 @@ fn test_results_in(output: Option<&Value>) -> Option<TestSummary> {
     }
 }
 
+/// Codex reports which files an edit touches, but not the text that changed.
+fn codex_file_change_started(call_id: Option<String>, item: &Value) -> AgentEventKind {
+    let changes: Vec<(&str, &str)> = item
+        .get("changes")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let path = c.get("path")?.as_str()?;
+            Some((c.get("kind").and_then(|v| v.as_str())?, path))
+        })
+        .collect();
+    let summary: Vec<String> = changes
+        .iter()
+        .map(|(kind, path)| format!("{kind} {path}"))
+        .collect();
+    AgentEventKind::ToolCallStarted {
+        call_id,
+        tool_name: "file_change".to_string(),
+        input_summary: truncate_utf8(&summary.join(", "), 240),
+        command: None,
+        file_path: match changes.as_slice() {
+            [(_, path)] => Some(truncate_utf8(path, 512)),
+            _ => None,
+        },
+        old_text: None,
+        new_text: None,
+        input_json: item
+            .get("changes")
+            .and_then(|v| serde_json::to_string_pretty(v).ok())
+            .map(|s| truncate_utf8(&s, MAX_TOOL_PAYLOAD_BYTES)),
+    }
+}
+
 fn build_tool_started(
     call_id: Option<String>,
     tool_name: String,
@@ -928,10 +962,7 @@ impl CodexStreamParser {
                             input_json: None,
                         }]
                     }
-                    "file_change" => vec![AgentEventKind::PhaseChanged {
-                        phase: SessionPhase::Writing,
-                        summary: "Editing files".to_string(),
-                    }],
+                    "file_change" => vec![codex_file_change_started(call_id, item)],
                     _ => vec![],
                 }
             }
@@ -962,6 +993,14 @@ impl CodexStreamParser {
                             test_results: parse_test_output(out),
                         }]
                     }
+                    "file_change" => vec![AgentEventKind::ToolCallFinished {
+                        call_id,
+                        tool_name: "file_change".to_string(),
+                        ok: item.get("status").and_then(|v| v.as_str()) == Some("completed"),
+                        output_summary: String::new(),
+                        duration_ms: None,
+                        test_results: None,
+                    }],
                     "agent_message" => {
                         let text = item
                             .get("text")
@@ -1218,6 +1257,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// The lines are from codex-cli 0.163.0, run against a local server.
+    #[test]
+    fn codex_file_changes_name_the_files() {
+        let mut p = CodexStreamParser::default();
+        let started = p.parse_line(r#"{"type":"item.started","item":{"id":"item_0","type":"file_change","changes":[{"path":"/w/a.txt","kind":"update"},{"path":"/w/b.txt","kind":"add"}],"status":"in_progress"}}"#);
+        assert!(matches!(
+            started.as_slice(),
+            [AgentEventKind::ToolCallStarted { call_id: Some(id), tool_name, input_summary, file_path: None, .. }]
+                if id == "item_0" && tool_name == "file_change"
+                    && input_summary == "update /w/a.txt, add /w/b.txt"
+        ));
+        for (status, expected) in [("completed", true), ("failed", false)] {
+            let finished = p.parse_line(&format!(
+                r#"{{"type":"item.completed","item":{{"id":"item_0","type":"file_change","changes":[],"status":"{status}"}}}}"#
+            ));
+            assert!(matches!(
+                finished.as_slice(),
+                [AgentEventKind::ToolCallFinished { call_id: Some(id), ok, .. }]
+                    if id == "item_0" && *ok == expected
+            ));
+        }
     }
 
     #[test]

@@ -16,6 +16,8 @@ const MAX_FAILING_NAMES: usize = 10;
 const MAX_NOTE_BYTES: usize = 300;
 const MAX_LAST_MESSAGE_BYTES: usize = 1200;
 
+const NO_TESTS_RAN: &str = "the command finished, but no tests ran";
+
 const DONE_NOTE: &str = "STEADLOOP DONE:";
 const CRITERION_NOTE: &str = "STEADLOOP CRITERION ";
 
@@ -300,6 +302,8 @@ fn judge_test_run(
 ) -> (TestOutcome, String) {
     match counts {
         Some(c) if c.failed > 0 || !ok => (TestOutcome::Failed, c.summary.clone()),
+        // Runners also exit 0 when a filter matches nothing.
+        Some(c) if c.passed == 0 => (TestOutcome::Unknown, NO_TESTS_RAN.into()),
         Some(c) => (TestOutcome::Passed, c.summary.clone()),
         // Headless agents may only edit files unless the user's own rules allow more.
         None if !ok && was_denied(output) => (
@@ -310,6 +314,7 @@ fn judge_test_run(
             TestOutcome::Failed,
             "the command failed without reporting test counts".into(),
         ),
+        None if reports_no_tests(output) => (TestOutcome::Unknown, NO_TESTS_RAN.into()),
         // In `cargo test | tail` or `cargo test; echo done`, the exit status is not the tests'.
         None if command.contains(['|', ';', '\n']) => (
             TestOutcome::Unknown,
@@ -320,6 +325,14 @@ fn judge_test_run(
             "exit status 0, no test counts in the output".into(),
         ),
     }
+}
+
+/// Jest and Vitest say this instead of printing totals, and exit 0 if told to pass anyway.
+fn reports_no_tests(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    ["no tests found", "no test files found"]
+        .iter()
+        .any(|w| output.contains(w))
 }
 
 fn was_denied(output: &str) -> bool {
@@ -374,7 +387,7 @@ fn parse_note(line: &str) -> Option<Note> {
 
 fn is_edit_tool(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    ["edit", "write", "replace", "patch"]
+    ["edit", "write", "replace", "patch", "file_change"]
         .iter()
         .any(|w| name.contains(w))
         && !name.contains("todo")
@@ -596,7 +609,7 @@ mod tests {
             call_id: Some(id.into()),
             tool_name: "Bash".into(),
             ok,
-            output_summary: String::new(),
+            output_summary: truncate_utf8(output, 300),
             duration_ms: None,
             test_results: parse_test_output(output),
         }
@@ -708,6 +721,48 @@ mod tests {
             &[],
         );
         assert_eq!(p.last_test_results[0].outcome, TestOutcome::Failed);
+    }
+
+    #[test]
+    fn a_codex_edit_makes_earlier_test_results_out_of_date() {
+        let p = progress_from_events(
+            &events(vec![vec![
+                start("1", "command_execution", Some("cargo test")),
+                finish("1", true, "test result: ok. 2 passed; 0 failed;"),
+                start("2", "file_change", None),
+            ]]),
+            &[],
+        );
+        assert!(p.last_test_results[0].edited_since);
+    }
+
+    #[test]
+    fn a_command_that_ran_no_tests_did_not_pass() {
+        let none = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 25 filtered out";
+        for (output, ok, expected) in [
+            (none, true, TestOutcome::Unknown),
+            (
+                "No tests found, exiting with code 0",
+                true,
+                TestOutcome::Unknown,
+            ),
+            (none, false, TestOutcome::Failed),
+            // One crate without tests does not hide the results of another.
+            (
+                "test result: ok. 0 passed; 0 failed\ntest result: ok. 3 passed; 0 failed",
+                true,
+                TestOutcome::Passed,
+            ),
+        ] {
+            let p = progress_from_events(
+                &events(vec![vec![
+                    start("c", "command_execution", Some("cargo test some_name")),
+                    finish("c", ok, output),
+                ]]),
+                &[],
+            );
+            assert_eq!(p.last_test_results[0].outcome, expected, "{output}");
+        }
     }
 
     #[test]
