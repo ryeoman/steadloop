@@ -1240,11 +1240,11 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf);
                     if req.starts_with("GET /health") {
                         let _ = sock
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                             .await;
                     } else {
                         let _ = sock
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
                     }
                 });
