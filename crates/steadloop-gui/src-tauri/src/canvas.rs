@@ -146,7 +146,7 @@ pub fn open_in_terminal(path: &Path) -> Result<(), String> {
         if !status.success() {
             return Err("Failed to launch Terminal".into());
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -244,7 +244,7 @@ end run"#;
         if !status.success() {
             return Err("Failed to run command in Terminal".into());
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
