@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api/client";
-import { canvasApi, type RepoSummary, type TaskConflictInfo } from "./api/canvas";
+import { canvasApi, type RepoSummary } from "./api/canvas";
 import {
   InspectorDrawer,
   type InspectorTab,
@@ -21,11 +21,8 @@ import { Sidebar } from "./components/Sidebar";
 import { TaskInspector } from "./components/TaskInspector";
 import { isTaskActive, TaskFilter, TaskList } from "./components/TaskList";
 import { UpdateModal } from "./components/UpdateModal";
+import { useSteadloopStream } from "./hooks/useSteadloopStream";
 import type {
-  EnsureDaemonResult,
-  LiveSessionSnapshot,
-  ProjectRecord,
-  ProviderHealthRecord,
   TaskRecord,
   ThemeMode,
   UpdateInfo,
@@ -51,22 +48,58 @@ function applyTheme(mode: ThemeMode) {
 }
 
 export default function App() {
-  const [daemonOnline, setDaemonOnline] = useState(false);
-  const [daemonChecking, setDaemonChecking] = useState(true);
-  const [daemonInfo, setDaemonInfo] = useState<EnsureDaemonResult | null>(null);
-
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [tasks, setTasks] = useState<TaskRecord[]>([]);
-  const [providers, setProviders] = useState<ProviderHealthRecord[]>([]);
-  const [activeSessions, setActiveSessions] = useState<
-    Record<string, LiveSessionSnapshot>
-  >({});
   const [repoSummaries, setRepoSummaries] = useState<
     Record<string, RepoSummary>
   >({});
-  const [taskConflicts, setTaskConflicts] = useState<
-    Record<string, TaskConflictInfo>
-  >({});
+
+  const refreshRepoSummaries = useCallback(
+    async (paths: string[]) => {
+      const unique = Array.from(
+        new Set(paths.map((p) => normalizeRepoPath(p)).filter(Boolean)),
+      );
+      if (unique.length === 0) return;
+      const entries = await Promise.all(
+        unique.map(async (norm) => {
+          try {
+            const summary = await canvasApi.getRepoSummary(norm);
+            return [norm, summary] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      setRepoSummaries((prev) => {
+        const next = { ...prev };
+        for (const entry of entries) {
+          if (entry) next[entry[0]] = entry[1];
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const {
+    daemonOnline,
+    daemonChecking,
+    daemonInfo,
+    errorBanner,
+    setErrorBanner,
+    projects,
+    tasks,
+    providers,
+    activeSessions,
+    taskConflicts,
+    streamState,
+    agentEvents,
+    resyncNonce,
+    refreshAll,
+    connectDaemon,
+  } = useSteadloopStream({
+    onTaskSettled: (t) => {
+      void refreshRepoSummaries([t.repo_path]);
+    },
+  });
 
   const [selectedProjectPath, setSelectedProjectPath] = useState<string | null>(
     null,
@@ -110,7 +143,6 @@ export default function App() {
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<
     string | null
   >(() => localStorage.getItem(DISMISSED_UPDATE_KEY));
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem(THEME_STORAGE_KEY) as ThemeMode | null;
@@ -138,75 +170,6 @@ export default function App() {
     localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed));
   }, [sidebarCollapsed]);
 
-  const refreshRepoSummaries = useCallback(
-    async (paths: string[]) => {
-      const unique = Array.from(
-        new Set(paths.map((p) => normalizeRepoPath(p)).filter(Boolean)),
-      );
-      if (unique.length === 0) return;
-      const entries = await Promise.all(
-        unique.map(async (norm) => {
-          try {
-            const summary = await canvasApi.getRepoSummary(norm);
-            return [norm, summary] as const;
-          } catch {
-            return null;
-          }
-        }),
-      );
-      setRepoSummaries((prev) => {
-        const next = { ...prev };
-        for (const entry of entries) {
-          if (entry) next[entry[0]] = entry[1];
-        }
-        return next;
-      });
-    },
-    [],
-  );
-
-  const refreshAll = useCallback(async () => {
-    try {
-      const status = await api.getDaemonStatus();
-      setDaemonOnline(status.healthy);
-      setProviders(status.providers);
-      const [projs, taskList, sessions, conflicts] = await Promise.all([
-        api.listProjects(),
-        api.listTasks(),
-        api.listActiveSessions().catch(() => ({})),
-        canvasApi.getTaskConflicts().catch(() => ({})),
-      ]);
-      setProjects(projs);
-      setTasks(taskList);
-      setActiveSessions(sessions);
-      setTaskConflicts(conflicts);
-      setErrorBanner(null);
-    } catch {
-      setDaemonOnline(false);
-    }
-  }, []);
-
-  const connectDaemon = useCallback(async () => {
-    setDaemonChecking(true);
-    try {
-      const res = await api.ensureDaemonRunning();
-      setDaemonInfo(res);
-      setDaemonOnline(res.online);
-      if (res.online) {
-        await refreshAll();
-      }
-    } catch (e) {
-      setDaemonOnline(false);
-      setErrorBanner(String(e));
-    } finally {
-      setDaemonChecking(false);
-    }
-  }, [refreshAll]);
-
-  useEffect(() => {
-    connectDaemon();
-  }, [connectDaemon]);
-
   const runUpdateCheck = useCallback(async (force: boolean) => {
     setUpdateChecking(true);
     try {
@@ -226,18 +189,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [runUpdateCheck]);
 
-  const hasActiveTasks = useMemo(
-    () => tasks.some((t) => isTaskActive(t.state)),
-    [tasks],
-  );
-
-  useEffect(() => {
-    const ms = hasActiveTasks ? 1500 : 5000;
-    const timer = setInterval(refreshAll, ms);
-    return () => clearInterval(timer);
-  }, [hasActiveTasks, refreshAll]);
-
-  // Refresh Git repo summaries on repo set changes and every 20s
+  // Refresh Git repo summaries on repo set changes and every 30s
   const allRepoPaths = useMemo(
     () => [
       ...projects.map((p) => p.repo_path),
@@ -250,7 +202,7 @@ export default function App() {
     refreshRepoSummaries(allRepoPaths);
     const timer = setInterval(() => {
       refreshRepoSummaries(allRepoPaths);
-    }, 20000);
+    }, 30000);
     return () => clearInterval(timer);
   }, [allRepoPaths, refreshRepoSummaries]);
 
@@ -258,7 +210,10 @@ export default function App() {
     const triageQueue = tasks.filter(
       (t) =>
         !t.archived_at &&
-        (t.state === "REVIEW_REQUIRED" || t.state === "BLOCKED"),
+        (t.state === "REVIEW_REQUIRED" ||
+          (t.state === "BLOCKED" &&
+            t.blocked_reason !== "cooldown_waiting" &&
+            t.blocked_reason !== "no_available_provider")),
     );
     if (triageQueue.length === 0) return;
     const target = triageQueue[triageCursorRef.current % triageQueue.length];
@@ -407,6 +362,7 @@ export default function App() {
       <TopFleetBar
         daemonOnline={daemonOnline}
         daemonChecking={daemonChecking}
+        streamState={streamState}
         tasks={tasks}
         providers={providers}
         activeSessions={activeSessions}
@@ -539,6 +495,13 @@ export default function App() {
             <InspectorDrawer
               task={selectedTask}
               initialTab={drawerTab}
+              streamMode={streamState.mode}
+              streamEvents={selectedTask ? agentEvents[selectedTask.id] : undefined}
+              liveSessionFromStream={
+                selectedTask ? (activeSessions[selectedTask.id] ?? null) : null
+              }
+              providers={providers}
+              resyncNonce={resyncNonce}
               onClose={() => setSelectedTaskId(null)}
               onTaskUpdated={refreshAll}
               onError={setErrorBanner}
@@ -576,6 +539,13 @@ export default function App() {
             <TaskInspector
               task={selectedTask}
               initialTab={drawerTab}
+              streamMode={streamState.mode}
+              streamEvents={selectedTask ? agentEvents[selectedTask.id] : undefined}
+              liveSessionFromStream={
+                selectedTask ? (activeSessions[selectedTask.id] ?? null) : null
+              }
+              providers={providers}
+              resyncNonce={resyncNonce}
               onTaskUpdated={refreshAll}
               onError={setErrorBanner}
               onArchiveToggle={handleArchiveToggle}
@@ -643,12 +613,7 @@ export default function App() {
         providers={providers}
         onClose={() => setProvidersOpen(false)}
         onRefresh={async () => {
-          try {
-            const list = await api.listProviders();
-            setProviders(list);
-          } catch (e) {
-            setErrorBanner(String(e));
-          }
+          await refreshAll();
         }}
         onError={setErrorBanner}
       />

@@ -13,7 +13,7 @@ use steadloop_hosts::{
     HostIntegration, InstallScope, all_integrations,
 };
 use steadloop_providers::{AgentProvider, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter};
-use steadloop_runtime::RuntimeEngine;
+use steadloop_runtime::{RuntimeEngine, scheduler::SchedulerLoop};
 use steadloop_storage::Storage;
 
 #[derive(Parser)]
@@ -96,7 +96,11 @@ enum DaemonAction {
     /// Start the daemon in the background
     Start,
     /// Stop the running background daemon
-    Stop,
+    Stop {
+        /// Immediately preempt active tasks to HANDOFF without waiting for drain
+        #[arg(long)]
+        now: bool,
+    },
     /// Check daemon health
     Status,
     /// Install launchd (macOS) or systemd user service (Linux)
@@ -117,6 +121,7 @@ enum ProviderAction {
     Health,
     Enable { id: String },
     Disable { id: String },
+    ResetHealth { id: String },
 }
 
 #[derive(Subcommand)]
@@ -146,6 +151,16 @@ enum TaskAction {
     },
     Resume {
         id: String,
+    },
+    Pause {
+        id: String,
+    },
+    Handoff {
+        id: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
     },
     Cancel {
         id: String,
@@ -328,13 +343,69 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
                     "reconciled orphaned tasks on startup"
                 );
             }
+            engine.notify_scheduler();
+
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let scheduler_handle = SchedulerLoop::spawn(Arc::clone(&engine), shutdown_rx);
+
             let app = build_router(ApiState {
-                engine,
+                engine: Arc::clone(&engine),
                 auth_token: token,
             });
             let listener = tokio::net::TcpListener::bind(&cfg.api_bind).await?;
             tracing::info!(bind = %cfg.api_bind, "steadloopd listening");
-            axum::serve(listener, app).await?;
+
+            let (api_shutdown_tx, api_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let serve_handle = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = api_shutdown_rx.await;
+                    })
+                    .await
+            });
+
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            #[cfg(unix)]
+            let mut sigint =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+            #[cfg(unix)]
+            recv_unix_shutdown_signal(&mut sigterm, &mut sigint).await;
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+
+            tracing::info!("shutdown signal received, draining active tasks");
+            let _ = shutdown_tx.send(true);
+            let _ = api_shutdown_tx.send(());
+
+            let (force_now_tx, force_now_rx) = tokio::sync::oneshot::channel::<()>();
+            let force_watcher = tokio::spawn(async move {
+                #[cfg(unix)]
+                recv_unix_shutdown_signal(&mut sigterm, &mut sigint).await;
+                #[cfg(not(unix))]
+                let _ = tokio::signal::ctrl_c().await;
+
+                tracing::warn!("second shutdown signal received, forcing immediate handoff");
+                let _ = force_now_tx.send(());
+            });
+
+            engine.graceful_shutdown(force_now_rx).await;
+            force_watcher.abort();
+            let _ = scheduler_handle.await;
+
+            let serve_res = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                serve_handle,
+            )
+            .await;
+            if let Ok(Ok(Err(e))) = serve_res {
+                let _ = std::fs::remove_file(&cfg.pid_file_path);
+                return Err(e.into());
+            }
+
+            let _ = std::fs::remove_file(&cfg.pid_file_path);
         }
         DaemonAction::Start => {
             let client = make_client(cfg)?;
@@ -371,11 +442,34 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
             }
             anyhow::bail!("steadloopd failed to start within timeout");
         }
-        DaemonAction::Stop => {
+        DaemonAction::Stop { now } => {
             if cfg.pid_file_path.exists() {
-                let pid = std::fs::read_to_string(&cfg.pid_file_path)?;
-                let _ = std::process::Command::new("kill").arg(pid.trim()).status();
-                let _ = std::fs::remove_file(&cfg.pid_file_path);
+                let pid_str = std::fs::read_to_string(&cfg.pid_file_path)?;
+                let pid = pid_str.trim();
+                if !pid.is_empty() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", pid])
+                        .status();
+                    if now {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let _ = std::process::Command::new("kill")
+                            .args(["-TERM", pid])
+                            .status();
+                    }
+                    let timeout = std::time::Duration::from_secs(
+                        cfg.shutdown_drain_secs + cfg.cancel_grace_secs + 5,
+                    );
+                    let deadline = tokio::time::Instant::now() + timeout;
+                    while tokio::time::Instant::now() < deadline {
+                        if !cfg.pid_file_path.exists() || !is_pid_alive(pid) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+                if !is_pid_alive(pid) {
+                    let _ = std::fs::remove_file(&cfg.pid_file_path);
+                }
             }
             print_out(&serde_json::json!({"status": "stopped"}), json_out, || {
                 println!("steadloopd stopped");
@@ -469,6 +563,38 @@ async fn handle_daemon(cfg: &SteadloopConfig, action: DaemonAction, json_out: bo
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn recv_unix_shutdown_signal(
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
+    }
+}
+
+fn is_pid_alive(pid: &str) -> bool {
+    if pid.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 async fn handle_doctor(cfg: &SteadloopConfig, json_out: bool) -> Result<()> {
@@ -621,6 +747,12 @@ async fn handle_providers(
             let res = client.disable_provider(&id).await?;
             print_out(&res, json_out, || println!("Disabled {id}"));
         }
+        ProviderAction::ResetHealth { id } => {
+            let res = client.reset_provider_health(&id).await?;
+            print_out(&res, json_out, || {
+                println!("Reset health for {} ({:?})", res.provider, res.state)
+            });
+        }
     }
     Ok(())
 }
@@ -748,6 +880,16 @@ async fn handle_tasks(cfg: &SteadloopConfig, action: TaskAction, json_out: bool)
         TaskAction::Resume { id } => {
             let task = client.resume_task(&id).await?;
             print_out(&task, json_out, || println!("Resumed {}", task.id));
+        }
+        TaskAction::Pause { id } => {
+            let task = client.pause_task(&id).await?;
+            print_out(&task, json_out, || println!("Paused {}", task.id));
+        }
+        TaskAction::Handoff { id, to, reason } => {
+            let task = client
+                .handoff_task(&id, to.as_deref(), reason.as_deref())
+                .await?;
+            print_out(&task, json_out, || println!("Handed off {}", task.id));
         }
         TaskAction::Cancel { id } => {
             let task = client.cancel_task(&id).await?;

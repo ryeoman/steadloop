@@ -8,6 +8,7 @@ license.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 steadloop-api = { path = "../../steadloop-api" }
@@ -15,4 +16,5 @@ steadloop-core = { path = "../../steadloop-core" }
 steadloop-worktree = { path = "../../steadloop-worktree" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 tokio.workspace = true

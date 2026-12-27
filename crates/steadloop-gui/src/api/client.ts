@@ -8,6 +8,7 @@ import type {
   LiveSessionSnapshot,
   ProjectRecord,
   ProviderHealthRecord,
+  StreamStateSnapshot,
   TaskDetailResponse,
   TaskEventsResponse,
   TaskLogsResponse,
@@ -59,6 +60,13 @@ export const api = {
     invoke<Record<string, LiveSessionSnapshot>>("list_active_sessions"),
 
   submitTask: (spec: TaskSpec) => invoke<TaskRecord>("submit_task", { spec }),
+  pauseTask: (id: string) => invoke<TaskRecord>("pause_task", { id }),
+  handoffTask: (id: string, target?: string | null, reason?: string | null) =>
+    invoke<TaskRecord>("handoff_task", {
+      id,
+      target: target ?? null,
+      reason: reason ?? null,
+    }),
   resumeTask: (id: string) => invoke<TaskRecord>("resume_task", { id }),
   cancelTask: (id: string) => invoke<TaskRecord>("cancel_task", { id }),
   approveTask: (id: string) => invoke<TaskRecord>("approve_task", { id }),
@@ -68,6 +76,8 @@ export const api = {
     invoke<TaskRecord>("follow_up_task", { id, message }),
 
   listProviders: () => invoke<ProviderHealthRecord[]>("list_providers"),
+  resetProviderHealth: (id: string) =>
+    invoke<ProviderHealthRecord>("reset_provider_health", { id }),
   enableProvider: (id: string) => invoke<void>("enable_provider", { id }),
   disableProvider: (id: string) => invoke<void>("disable_provider", { id }),
 
@@ -75,6 +85,9 @@ export const api = {
     invoke<ExecutionRecord[]>("list_executions", {
       taskId: taskId ?? null,
     }),
+
+  getStreamStatus: () => invoke<StreamStateSnapshot>("get_stream_status"),
+  triggerStreamResync: () => invoke<void>("trigger_stream_resync"),
 
   checkForUpdates: (force: boolean) =>
     invoke<UpdateInfo>("check_for_updates", { force }),

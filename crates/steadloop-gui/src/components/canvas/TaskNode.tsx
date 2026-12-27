@@ -1,9 +1,10 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  ArrowRightLeft,
   Bug,
   CheckCircle2,
   Code2,
@@ -16,10 +17,12 @@ import {
   History,
   Layers,
   Link2,
+  Pause,
   Play,
   Terminal,
 } from "lucide-react";
-import type { AgentRole, TaskState } from "../../types/steadloop";
+import { api } from "../../api/client";
+import type { AgentRole, BlockedReason, TaskState } from "../../types/steadloop";
 import { formatStateLabel, relativeTime } from "../TaskList";
 import type { TaskNodeData } from "./layout";
 
@@ -99,9 +102,31 @@ function formatElapsed(iso: string): string {
   return `${Math.floor(mins / 60)}h ${mins % 60}m`;
 }
 
+function blockedReasonLabel(reason: BlockedReason): string {
+  switch (reason) {
+    case "cooldown_waiting":
+      return "Cooldown waiting";
+    case "no_available_provider":
+      return "No provider";
+    case "auth_required":
+      return "Auth required";
+    case "no_installed_provider":
+      return "No installed CLI";
+    case "dependency_failed":
+      return "Dep failed";
+    case "max_handoffs_reached":
+      return "Max handoffs";
+    case "missing_worktree":
+      return "Missing worktree";
+    case "manual_pause":
+      return "Paused";
+  }
+}
+
 export const TaskNode = memo(function TaskNode({ data }: NodeProps) {
   const d = data as TaskNodeData;
   const { task, liveSession, conflict, waitingDepCount, density, selected, dimmed } = d;
+  const [quickBusy, setQuickBusy] = useState(false);
 
   const isRunning = task.state === "RUNNING";
   const isStalled =
@@ -269,6 +294,30 @@ export const TaskNode = memo(function TaskNode({ data }: NodeProps) {
             flexShrink: 0,
           }}
         >
+          {task.state === "BLOCKED" && task.blocked_reason && (
+            <span
+              className="badge"
+              style={{
+                background:
+                  task.blocked_reason === "manual_pause"
+                    ? "var(--bg-surface)"
+                    : "var(--amber-soft)",
+                border:
+                  task.blocked_reason === "manual_pause"
+                    ? "1px solid var(--border-default)"
+                    : undefined,
+                color:
+                  task.blocked_reason === "manual_pause"
+                    ? "var(--text-secondary)"
+                    : "var(--amber)",
+                fontSize: 10,
+                padding: "1px 5px",
+              }}
+              title={`Blocked reason: ${task.blocked_reason}`}
+            >
+              {blockedReasonLabel(task.blocked_reason)}
+            </span>
+          )}
           {waitingDepCount > 0 && task.state === "PENDING" && (
             <span
               className="badge"
@@ -439,20 +488,48 @@ export const TaskNode = memo(function TaskNode({ data }: NodeProps) {
             </button>
           )}
           {task.state === "RUNNING" && (
-            <button
-              className="btn nodrag"
-              style={{
-                padding: "4px 9px",
-                fontSize: 11.5,
-                color: "var(--accent-text)",
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                d.onSelectTask(task.id, "output");
-              }}
-            >
-              Streaming…
-            </button>
+            <>
+              <button
+                className="node-icon-btn nodrag"
+                title="Pause task"
+                disabled={quickBusy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setQuickBusy(true);
+                  void api.pauseTask(task.id).finally(() => setQuickBusy(false));
+                }}
+              >
+                <Pause size={11} />
+              </button>
+              <button
+                className="node-icon-btn nodrag"
+                title="Switch provider (auto-handoff)"
+                disabled={quickBusy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setQuickBusy(true);
+                  void api
+                    .handoffTask(task.id, null, "Switched from canvas")
+                    .finally(() => setQuickBusy(false));
+                }}
+              >
+                <ArrowRightLeft size={11} />
+              </button>
+              <button
+                className="btn nodrag"
+                style={{
+                  padding: "4px 9px",
+                  fontSize: 11.5,
+                  color: "var(--accent-text)",
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  d.onSelectTask(task.id, "output");
+                }}
+              >
+                Streaming…
+              </button>
+            </>
           )}
           {(task.state === "HANDOFF" || task.state === "CHECKPOINTING") && (
             <button

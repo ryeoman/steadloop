@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Check,
   CheckCircle2,
   Copy,
@@ -8,6 +9,7 @@ import {
   FileText,
   GitBranch,
   History,
+  Pause,
   Play,
   RotateCcw,
   Terminal,
@@ -16,9 +18,12 @@ import {
 import { api } from "../api/client";
 import type {
   AgentEvent,
+  BlockedReason,
   Checkpoint,
   ExecutionRecord,
   LiveSessionSnapshot,
+  ProviderHealthRecord,
+  StreamMode,
   TaskDetailResponse,
   TaskRecord,
   WorktreeDiff,
@@ -33,9 +38,35 @@ import {
 
 type InspectorTab = "output" | "diff" | "checkpoints" | "prompt";
 
+function formatBlockedReason(reason: BlockedReason): string {
+  switch (reason) {
+    case "auth_required":
+      return "Auth required";
+    case "manual_pause":
+      return "Paused";
+    case "cooldown_waiting":
+      return "Waiting for cooldown";
+    case "no_available_provider":
+      return "No available provider";
+    case "no_installed_provider":
+      return "No installed provider";
+    case "dependency_failed":
+      return "Dependency failed";
+    case "max_handoffs_reached":
+      return "Max handoffs reached";
+    case "missing_worktree":
+      return "Missing worktree";
+  }
+}
+
 interface TaskInspectorProps {
   task: TaskRecord | null;
   initialTab?: InspectorTab;
+  streamMode?: StreamMode;
+  streamEvents?: AgentEvent[];
+  liveSessionFromStream?: LiveSessionSnapshot | null;
+  providers?: ProviderHealthRecord[];
+  resyncNonce?: number;
   onTaskUpdated: () => void;
   onError: (msg: string) => void;
   onArchiveToggle?: (task: TaskRecord) => void;
@@ -94,6 +125,11 @@ function renderDiffLines(diffText: string) {
 export function TaskInspector({
   task,
   initialTab,
+  streamMode,
+  streamEvents,
+  liveSessionFromStream,
+  providers = [],
+  resyncNonce = 0,
   onTaskUpdated,
   onError,
   onArchiveToggle,
@@ -104,14 +140,22 @@ export function TaskInspector({
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [diff, setDiff] = useState<WorktreeDiff | null>(null);
   const [logs, setLogs] = useState<string>("");
-  const [logOffset, setLogOffset] = useState<number>(0);
+  const [rawView, setRawView] = useState<boolean>(false);
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [liveSession, setLiveSession] = useState<LiveSessionSnapshot | null>(null);
   const [executions, setExecutions] = useState<ExecutionRecord[]>([]);
   const [copiedDiff, setCopiedDiff] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [switchReason, setSwitchReason] = useState("");
+
+  const maxKnownSeqRef = useRef<Map<string, number>>(new Map());
+  const diffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastToolSeqRef = useRef<number>(0);
+  const logOffsetRef = useRef<number>(0);
 
   const activeTaskId = task?.id ?? null;
+  const isLiveStream = streamMode === "live";
 
   useEffect(() => {
     if (initialTab) {
@@ -119,19 +163,41 @@ export function TaskInspector({
     }
   }, [activeTaskId, initialTab]);
 
-  // Reset per-task state when switching tasks
+  // Reset per-task display state when switching tasks; seed cursor at 0 since events are cleared
   useEffect(() => {
+    if (activeTaskId) {
+      maxKnownSeqRef.current.set(activeTaskId, 0);
+    }
     setLogs("");
-    setLogOffset(0);
+    logOffsetRef.current = 0;
     setEvents([]);
     setLiveSession(null);
     setExecutions([]);
     setDiff(null);
     setCheckpoints([]);
     setDetail(null);
+    setSwitchOpen(false);
+    setSwitchReason("");
+    lastToolSeqRef.current = 0;
   }, [activeTaskId]);
 
-  // Fetch detail, checkpoints, diff, executions
+  const scheduleDiffRefresh = useCallback((taskId: string) => {
+    if (diffTimerRef.current) clearTimeout(diffTimerRef.current);
+    diffTimerRef.current = setTimeout(() => {
+      api
+        .getTaskDiff(taskId)
+        .then((df) => setDiff(df))
+        .catch(() => {});
+    }, 500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (diffTimerRef.current) clearTimeout(diffTimerRef.current);
+    };
+  }, []);
+
+  // Fetch detail, checkpoints, diff, executions on open/update; poll ONLY when not live
   useEffect(() => {
     if (!activeTaskId) return;
     let cancelled = false;
@@ -158,23 +224,111 @@ export function TaskInspector({
       }
     };
 
-    load();
+    void load();
+    if (isLiveStream) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const interval = setInterval(load, task && isTaskActive(task.state) ? 2000 : 6000);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [activeTaskId, task?.state, task?.updated_at]);
+  }, [activeTaskId, task?.state, task?.updated_at, isLiveStream, resyncNonce]);
 
-  // Incremental structured session event stream (long-poll while active)
+  // Debounced diff refresh on state transition
+  useEffect(() => {
+    if (!activeTaskId || !task?.state) return;
+    scheduleDiffRefresh(activeTaskId);
+  }, [activeTaskId, task?.state, scheduleDiffRefresh]);
+
+  // Catch-up pagination on open or resync_required (persistent cursor per task)
   useEffect(() => {
     if (!activeTaskId) return;
     let cancelled = false;
-    let cursor = 0;
+
+    const catchUp = async () => {
+      let cursor = maxKnownSeqRef.current.get(activeTaskId) ?? 0;
+      while (!cancelled) {
+        try {
+          const resp = await api.getTaskEvents(activeTaskId, cursor, 500, 0);
+          if (cancelled) return;
+          if (resp.events.length > 0) {
+            cursor = Math.max(cursor, resp.last_seq);
+            maxKnownSeqRef.current.set(activeTaskId, cursor);
+            setEvents((prev) => {
+              const seen = new Set(prev.map((e) => e.seq));
+              const fresh = resp.events.filter((e) => !seen.has(e.seq));
+              return fresh.length > 0 ? [...prev, ...fresh] : prev;
+            });
+          }
+          if (resp.live_session) {
+            setLiveSession(resp.live_session);
+          }
+          if (resp.events.length < 500) break;
+        } catch {
+          break;
+        }
+      }
+    };
+
+    void catchUp();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTaskId, resyncNonce]);
+
+  // Ingest live steadloop://agent-events while stream is live
+  useEffect(() => {
+    if (!activeTaskId || !streamEvents || streamEvents.length === 0) return;
+    let maxSeq = maxKnownSeqRef.current.get(activeTaskId) ?? 0;
+    let hasToolFinished = false;
+    const incoming: AgentEvent[] = [];
+
+    for (const ev of streamEvents) {
+      if (ev.seq > maxSeq) {
+        maxSeq = ev.seq;
+      }
+      incoming.push(ev);
+      if (
+        ev.kind.type === "tool_call_finished" &&
+        ev.seq > lastToolSeqRef.current
+      ) {
+        lastToolSeqRef.current = ev.seq;
+        hasToolFinished = true;
+      }
+    }
+
+    maxKnownSeqRef.current.set(activeTaskId, maxSeq);
+    setEvents((prev) => {
+      const seen = new Set(prev.map((e) => e.seq));
+      const fresh = incoming.filter((e) => !seen.has(e.seq));
+      return fresh.length > 0 ? [...prev, ...fresh] : prev;
+    });
+
+    if (hasToolFinished) {
+      scheduleDiffRefresh(activeTaskId);
+    }
+  }, [activeTaskId, streamEvents, scheduleDiffRefresh]);
+
+  // Sync live session from SSE stream
+  useEffect(() => {
+    if (liveSessionFromStream !== undefined) {
+      setLiveSession(liveSessionFromStream);
+    }
+  }, [liveSessionFromStream]);
+
+  // Fallback event long-poll ONLY when stream is NOT live
+  useEffect(() => {
+    if (!activeTaskId || isLiveStream) return;
+    let cancelled = false;
 
     const pump = async () => {
       while (!cancelled) {
         try {
+          const cursor = maxKnownSeqRef.current.get(activeTaskId) ?? 0;
           const isActiveNow = Boolean(task && isTaskActive(task.state));
           const resp = await api.getTaskEvents(
             activeTaskId,
@@ -184,12 +338,16 @@ export function TaskInspector({
           );
           if (cancelled) return;
           if (resp.events.length > 0) {
-            cursor = Math.max(cursor, resp.last_seq);
+            const nextCursor = Math.max(cursor, resp.last_seq);
+            maxKnownSeqRef.current.set(activeTaskId, nextCursor);
             setEvents((prev) => {
               const seen = new Set(prev.map((e) => e.seq));
               const fresh = resp.events.filter((e) => !seen.has(e.seq));
               return fresh.length > 0 ? [...prev, ...fresh] : prev;
             });
+            if (resp.events.some((e) => e.kind.type === "tool_call_finished")) {
+              scheduleDiffRefresh(activeTaskId);
+            }
           }
           setLiveSession(resp.live_session);
           if (!resp.running) {
@@ -202,17 +360,17 @@ export function TaskInspector({
       }
     };
 
-    pump();
+    void pump();
     return () => {
       cancelled = true;
     };
-  }, [activeTaskId, task?.state]);
+  }, [activeTaskId, isLiveStream, task?.state, scheduleDiffRefresh]);
 
-  // Incremental raw log polling
+  // Raw log fetch (poll ONLY when tab === "output" AND rawView is active)
   useEffect(() => {
-    if (!activeTaskId) return;
+    if (!activeTaskId || tab !== "output" || !rawView) return;
     let cancelled = false;
-    let currentOffset = logOffset;
+    let currentOffset = logOffsetRef.current;
 
     const pollLogs = async () => {
       try {
@@ -223,14 +381,20 @@ export function TaskInspector({
         }
         if (res.offset !== currentOffset) {
           currentOffset = res.offset;
-          setLogOffset(res.offset);
+          logOffsetRef.current = res.offset;
         }
       } catch {
         // Ignore transient log polling errors
       }
     };
 
-    pollLogs();
+    void pollLogs();
+    if (isLiveStream) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const interval = setInterval(
       pollLogs,
       task && isTaskActive(task.state) ? 1000 : 4000,
@@ -239,7 +403,7 @@ export function TaskInspector({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [activeTaskId, task?.state]);
+  }, [activeTaskId, tab, rawView, isLiveStream, task?.state]);
 
   if (!task) {
     return (
@@ -339,6 +503,18 @@ export function TaskInspector({
               <span className={stateBadgeClass(currentTask.state)}>
                 {formatStateLabel(currentTask.state)}
               </span>
+              {currentTask.state === "BLOCKED" && currentTask.blocked_reason && (
+                <span
+                  className="badge"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {formatBlockedReason(currentTask.blocked_reason)}
+                </span>
+              )}
             </div>
 
             <div
@@ -371,7 +547,121 @@ export function TaskInspector({
           </div>
 
           {/* Contextual Actions */}
-          <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+          <div style={{ display: "flex", gap: 8, flexShrink: 0, position: "relative" }}>
+            {(active ||
+              (currentTask.state === "BLOCKED" &&
+                currentTask.blocked_reason === "manual_pause")) && (
+              <>
+                {active && (
+                  <button
+                    className="btn"
+                    disabled={actionBusy}
+                    onClick={() => runAction(() => api.pauseTask(currentTask.id))}
+                    title="Pause task and preserve checkpoint"
+                  >
+                    <Pause size={13} />
+                    Pause
+                  </button>
+                )}
+                <div style={{ position: "relative" }}>
+                  <button
+                    className="btn"
+                    disabled={actionBusy}
+                    onClick={() => setSwitchOpen((v) => !v)}
+                    title="Hand off task to another provider"
+                  >
+                    <ArrowRightLeft size={13} />
+                    Switch Provider…
+                  </button>
+                  {switchOpen && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        right: 0,
+                        top: "calc(100% + 6px)",
+                        width: 240,
+                        background: "var(--bg-panel)",
+                        border: "1px solid var(--border-strong)",
+                        borderRadius: 8,
+                        padding: 10,
+                        boxShadow: "var(--shadow-modal)",
+                        zIndex: 50,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
+                        Hand off to provider
+                      </div>
+                      <input
+                        type="text"
+                        value={switchReason}
+                        onChange={(e) => setSwitchReason(e.target.value)}
+                        placeholder="Optional reason..."
+                        style={{
+                          width: "100%",
+                          padding: "4px 8px",
+                          fontSize: 11.5,
+                          borderRadius: 5,
+                          border: "1px solid var(--border-subtle)",
+                          background: "var(--bg-input)",
+                          color: "var(--text-primary)",
+                        }}
+                      />
+                      <button
+                        className="btn"
+                        style={{ justifyContent: "space-between", fontSize: 11.5 }}
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setSwitchOpen(false);
+                          void runAction(() =>
+                            api.handoffTask(
+                              currentTask.id,
+                              null,
+                              switchReason.trim() || null,
+                            ),
+                          );
+                        }}
+                      >
+                        <span>Auto-select best</span>
+                        <span style={{ color: "var(--text-muted)" }}>auto</span>
+                      </button>
+                      {providers
+                        .filter((p) => !p.manually_disabled)
+                        .map((p) => (
+                          <button
+                            key={p.provider}
+                            className="btn"
+                            style={{ justifyContent: "space-between", fontSize: 11.5 }}
+                            disabled={
+                              actionBusy || p.provider === currentTask.assigned_provider
+                            }
+                            onClick={() => {
+                              setSwitchOpen(false);
+                              void runAction(() =>
+                                api.handoffTask(
+                                  currentTask.id,
+                                  p.provider,
+                                  switchReason.trim() || null,
+                                ),
+                              );
+                            }}
+                          >
+                            <span className="mono">{p.provider}</span>
+                            <span style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                              {p.provider === currentTask.assigned_provider
+                                ? "current"
+                                : p.state}
+                            </span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
             {active && (
               <button
                 className="btn btn-danger"
@@ -541,6 +831,8 @@ export function TaskInspector({
             executions={executions}
             rawLogs={logs}
             followUpBusy={actionBusy}
+            viewMode={rawView ? "raw" : "timeline"}
+            onViewModeChange={(m) => setRawView(m === "raw")}
             onFollowUp={async (msg) => {
               await runAction(() => api.followUpTask(currentTask.id, msg));
             }}

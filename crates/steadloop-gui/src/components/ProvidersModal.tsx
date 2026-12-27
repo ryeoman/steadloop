@@ -49,6 +49,18 @@ export function ProvidersModal({
     }
   };
 
+  const resetHealth = async (p: ProviderHealthRecord) => {
+    setBusyProvider(p.provider);
+    try {
+      await api.resetProviderHealth(p.provider);
+      onRefresh();
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
   const filteredExecs = executions.filter((ex) => {
     if (!search.trim()) return true;
     const q = search.toLowerCase();
@@ -179,14 +191,26 @@ export function ProvidersModal({
                   </div>
                 )}
 
-                <button
-                  className="btn"
-                  disabled={busyProvider === p.provider}
-                  onClick={() => toggleProvider(p)}
-                  style={{ marginTop: "auto" }}
-                >
-                  {p.manually_disabled ? "Enable Provider" : "Disable Provider"}
-                </button>
+                <div style={{ display: "flex", gap: 6, marginTop: "auto" }}>
+                  <button
+                    className="btn"
+                    disabled={busyProvider === p.provider}
+                    onClick={() => toggleProvider(p)}
+                    style={{ flex: 1 }}
+                  >
+                    {p.manually_disabled ? "Enable Provider" : "Disable Provider"}
+                  </button>
+                  {(p.state === "AUTH_REQUIRED" || p.state === "UNAVAILABLE") && (
+                    <button
+                      className="btn btn-primary"
+                      disabled={busyProvider === p.provider}
+                      onClick={() => resetHealth(p)}
+                      title="Re-probe provider auth and health"
+                    >
+                      Reset Health
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

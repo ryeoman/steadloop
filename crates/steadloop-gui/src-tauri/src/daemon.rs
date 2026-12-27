@@ -23,6 +23,28 @@ fn is_valid_binary(p: &Path) -> bool {
     p.is_file() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
 }
 
+fn is_pid_alive(pid: &str) -> bool {
+    if pid.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 pub fn find_steadloop_cli() -> Option<PathBuf> {
     let mut candidates = Vec::new();
 
@@ -93,13 +115,39 @@ pub async fn ensure_daemon_running(client: &ApiClient) -> EnsureDaemonResult {
 
         // Daemon is idle and running an older/different version; stop it and start the bundled one.
         if let Some(ref cli_bin) = cli {
+            let cfg = SteadloopConfig::load_or_default().ok();
+            let pid_before = cfg
+                .as_ref()
+                .and_then(|c| std::fs::read_to_string(&c.pid_file_path).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let stop_timeout = cfg
+                .as_ref()
+                .map(|c| Duration::from_secs(c.shutdown_drain_secs + c.cancel_grace_secs + 5))
+                .unwrap_or_else(|| Duration::from_secs(23));
+
             let _ = Command::new(cli_bin)
                 .args(["daemon", "stop"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            let deadline = tokio::time::Instant::now() + stop_timeout;
+            while tokio::time::Instant::now() < deadline {
+                let pid_file_gone = cfg
+                    .as_ref()
+                    .map(|c| !c.pid_file_path.exists())
+                    .unwrap_or(true);
+                let proc_gone = pid_before
+                    .as_deref()
+                    .map(|p| !is_pid_alive(p))
+                    .unwrap_or(true);
+                if (pid_file_gone && proc_gone) || !client.health().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             restarted_for_upgrade = true;
         }
     } else if client.health().await {

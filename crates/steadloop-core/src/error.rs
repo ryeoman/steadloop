@@ -1,3 +1,4 @@
+use crate::models::BlockedReason;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -19,6 +20,12 @@ pub enum SteadloopError {
 
     #[error("no available provider: {0}")]
     NoAvailableProvider(String),
+
+    #[error("no routable provider ({reason}): {message}")]
+    NoRoutableProvider {
+        reason: BlockedReason,
+        message: String,
+    },
 
     #[error("storage error: {0}")]
     Storage(String),

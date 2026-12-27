@@ -140,7 +140,8 @@ async fn mid_task_failover_claude_to_antigravity_preserves_partial_work() {
 
     assert_eq!(done.state, TaskState::ReviewRequired);
     assert_eq!(done.assigned_provider, Some(ProviderId::Antigravity));
-    assert_eq!(done.handoff_count, 1);
+    // RateLimit handoffs do not increment handoff_count (guarded by max_cooldown_resumes instead).
+    assert_eq!(done.handoff_count, 0);
 
     let wt = done.worktree_path.as_ref().unwrap();
     assert!(

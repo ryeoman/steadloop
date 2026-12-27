@@ -1,6 +1,7 @@
 use crate::ids::{CheckpointId, ExecutionId, ProjectId, ProviderId, TaskId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -173,6 +174,47 @@ impl fmt::Display for ProviderState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedReason {
+    CooldownWaiting,
+    NoAvailableProvider,
+    AuthRequired,
+    NoInstalledProvider,
+    DependencyFailed,
+    MaxHandoffsReached,
+    MissingWorktree,
+    ManualPause,
+}
+
+impl BlockedReason {
+    pub fn is_auto_resumable(&self) -> bool {
+        matches!(
+            self,
+            BlockedReason::CooldownWaiting | BlockedReason::NoAvailableProvider
+        )
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BlockedReason::CooldownWaiting => "cooldown_waiting",
+            BlockedReason::NoAvailableProvider => "no_available_provider",
+            BlockedReason::AuthRequired => "auth_required",
+            BlockedReason::NoInstalledProvider => "no_installed_provider",
+            BlockedReason::DependencyFailed => "dependency_failed",
+            BlockedReason::MaxHandoffsReached => "max_handoffs_reached",
+            BlockedReason::MissingWorktree => "missing_worktree",
+            BlockedReason::ManualPause => "manual_pause",
+        }
+    }
+}
+
+impl fmt::Display for BlockedReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FailureKind {
     RateLimit,
@@ -244,6 +286,10 @@ pub struct TaskRecord {
     pub provider_lineage: Vec<ProviderId>,
     #[serde(default)]
     pub depends_on: Vec<TaskId>,
+    #[serde(default)]
+    pub blocked_reason: Option<BlockedReason>,
+    #[serde(default)]
+    pub cooldown_retry_count: u32,
 }
 
 fn default_attempt_number() -> u32 {
@@ -556,6 +602,121 @@ pub struct UpdateInfo {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConflictInfo {
+    pub conflicting_task_ids: Vec<String>,
+    pub overlapping_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResyncReason {
+    EpochChanged,
+    BufferEvicted,
+    Lagged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResyncRequired {
+    pub epoch: String,
+    pub current_seq: u64,
+    pub reason: ResyncReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamHello {
+    pub epoch: String,
+    pub current_seq: u64,
+    pub server_version: String,
+    pub replay_count: usize,
+    pub requires_resync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum StreamPayload {
+    AgentEvent(AgentEvent),
+    TaskUpdated(TaskRecord),
+    ProjectUpdated(ProjectRecord),
+    ProjectRemoved { id: String, repo_path: PathBuf },
+    ProviderHealthUpdated(Vec<ProviderHealthRecord>),
+    ConflictsUpdated(HashMap<String, TaskConflictInfo>),
+    ResyncRequired(ResyncRequired),
+}
+
+impl StreamPayload {
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            StreamPayload::AgentEvent(_) => "agent_event",
+            StreamPayload::TaskUpdated(_) => "task_updated",
+            StreamPayload::ProjectUpdated(_) => "project_updated",
+            StreamPayload::ProjectRemoved { .. } => "project_removed",
+            StreamPayload::ProviderHealthUpdated(_) => "provider_health_updated",
+            StreamPayload::ConflictsUpdated(_) => "conflicts_updated",
+            StreamPayload::ResyncRequired(_) => "resync_required",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamEnvelope {
+    pub epoch: String,
+    pub seq: u64,
+    pub payload: StreamPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncSnapshot {
+    pub epoch: String,
+    pub stream_seq: u64,
+    pub server_version: String,
+    pub tasks: Vec<TaskRecord>,
+    pub projects: Vec<ProjectRecord>,
+    pub providers: Vec<ProviderHealthRecord>,
+    pub active_sessions: HashMap<String, LiveSessionSnapshot>,
+    pub conflicts: HashMap<String, TaskConflictInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamMode {
+    #[default]
+    Connecting,
+    Live,
+    Reconnecting,
+    PollingFallback,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStateSnapshot {
+    pub mode: StreamMode,
+    pub attempt: u32,
+    pub reason: Option<String>,
+    pub epoch: Option<String>,
+    pub last_event_seq: u64,
+    pub last_frame_at: Option<DateTime<Utc>>,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub next_retry_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+impl Default for StreamStateSnapshot {
+    fn default() -> Self {
+        Self {
+            mode: StreamMode::Connecting,
+            attempt: 0,
+            reason: None,
+            epoch: None,
+            last_event_seq: 0,
+            last_frame_at: None,
+            last_sync_at: None,
+            next_retry_at: None,
+            last_error: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +743,150 @@ mod tests {
         h.state = ProviderState::Available;
         h.manually_disabled = true;
         assert!(!h.is_routable_at(now));
+    }
+
+    #[test]
+    fn blocked_reason_auto_resumable_classification() {
+        assert!(BlockedReason::CooldownWaiting.is_auto_resumable());
+        assert!(BlockedReason::NoAvailableProvider.is_auto_resumable());
+        for r in [
+            BlockedReason::AuthRequired,
+            BlockedReason::NoInstalledProvider,
+            BlockedReason::DependencyFailed,
+            BlockedReason::MaxHandoffsReached,
+            BlockedReason::MissingWorktree,
+            BlockedReason::ManualPause,
+        ] {
+            assert!(!r.is_auto_resumable());
+        }
+    }
+
+    #[test]
+    fn stream_payload_round_trips_agent_event_and_task_updated() {
+        let now = Utc::now();
+        let task = TaskRecord {
+            id: TaskId::new(),
+            title: "t".into(),
+            prompt: "p".into(),
+            role: AgentRole::Coder,
+            complexity: TaskComplexity::Medium,
+            effort: EffortLevel::Medium,
+            repo_path: PathBuf::from("/tmp/repo"),
+            base_branch: None,
+            worktree_path: None,
+            branch_name: None,
+            routing_policy: RoutingPolicy::Balanced,
+            state: TaskState::Pending,
+            assigned_provider: None,
+            assigned_model: None,
+            attempt_count: 0,
+            handoff_count: 0,
+            lease_owner: None,
+            lease_pid: None,
+            lease_expires_at: None,
+            idempotency_key: None,
+            acceptance_criteria: vec![],
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            provider_lineage: vec![],
+            depends_on: vec![],
+            blocked_reason: Some(BlockedReason::CooldownWaiting),
+            cooldown_retry_count: 2,
+        };
+        let task_env = StreamEnvelope {
+            epoch: "ep-1".into(),
+            seq: 5,
+            payload: StreamPayload::TaskUpdated(task.clone()),
+        };
+        let task_decoded: StreamEnvelope =
+            serde_json::from_str(&serde_json::to_string(&task_env).unwrap()).unwrap();
+        assert_eq!(task_decoded.seq, 5);
+        assert!(matches!(
+            task_decoded.payload,
+            StreamPayload::TaskUpdated(ref tr)
+                if tr.id == task.id
+                    && tr.blocked_reason == Some(BlockedReason::CooldownWaiting)
+                    && tr.cooldown_retry_count == 2
+        ));
+
+        let agent_ev = AgentEvent {
+            seq: 3,
+            task_id: task.id.clone(),
+            execution_id: ExecutionId::new(),
+            attempt_number: 1,
+            provider: ProviderId::ClaudeCode,
+            timestamp: now,
+            kind: AgentEventKind::AssistantDelta {
+                text: "hi".into(),
+                is_thinking: false,
+            },
+        };
+        let ev_env = StreamEnvelope {
+            epoch: "ep-1".into(),
+            seq: 6,
+            payload: StreamPayload::AgentEvent(agent_ev),
+        };
+        let ev_decoded: StreamEnvelope =
+            serde_json::from_str(&serde_json::to_string(&ev_env).unwrap()).unwrap();
+        assert_eq!(ev_decoded.seq, 6);
+        assert!(matches!(ev_decoded.payload, StreamPayload::AgentEvent(_)));
+
+        let env = StreamEnvelope {
+            epoch: "ep-1".into(),
+            seq: 7,
+            payload: StreamPayload::ResyncRequired(ResyncRequired {
+                epoch: "ep-1".into(),
+                current_seq: 7,
+                reason: ResyncReason::Lagged,
+            }),
+        };
+        let json = serde_json::to_string(&env).unwrap();
+        let decoded: StreamEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.seq, 7);
+    }
+
+    #[test]
+    fn legacy_task_record_json_deserializes_with_default_v06_fields() {
+        let mut value = serde_json::to_value(TaskRecord {
+            id: TaskId::new(),
+            title: "t".into(),
+            prompt: "p".into(),
+            role: AgentRole::Coder,
+            complexity: TaskComplexity::Low,
+            effort: EffortLevel::Low,
+            repo_path: PathBuf::from("."),
+            base_branch: None,
+            worktree_path: None,
+            branch_name: None,
+            routing_policy: RoutingPolicy::Balanced,
+            state: TaskState::Blocked,
+            assigned_provider: None,
+            assigned_model: None,
+            attempt_count: 1,
+            handoff_count: 0,
+            lease_owner: None,
+            lease_pid: None,
+            lease_expires_at: None,
+            idempotency_key: None,
+            acceptance_criteria: vec![],
+            last_error: Some("old".into()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            archived_at: None,
+            provider_lineage: vec![],
+            depends_on: vec![],
+            blocked_reason: None,
+            cooldown_retry_count: 0,
+        })
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("blocked_reason");
+        obj.remove("cooldown_retry_count");
+
+        let decoded: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.blocked_reason, None);
+        assert_eq!(decoded.cooldown_retry_count, 0);
     }
 }

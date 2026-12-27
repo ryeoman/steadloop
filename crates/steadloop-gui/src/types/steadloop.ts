@@ -1,3 +1,5 @@
+import type { TaskConflictInfo } from "../api/canvas";
+
 export type AgentRole =
   | "planner"
   | "architect"
@@ -31,6 +33,16 @@ export type TaskState =
   | "BLOCKED"
   | "CANCELLED"
   | "FAILED";
+
+export type BlockedReason =
+  | "cooldown_waiting"
+  | "no_available_provider"
+  | "auth_required"
+  | "no_installed_provider"
+  | "dependency_failed"
+  | "max_handoffs_reached"
+  | "missing_worktree"
+  | "manual_pause";
 
 export type ProviderState =
   | "AVAILABLE"
@@ -186,6 +198,8 @@ export interface TaskRecord {
   archived_at?: string | null;
   provider_lineage?: string[];
   depends_on?: string[];
+  blocked_reason?: BlockedReason | null;
+  cooldown_retry_count?: number;
 }
 
 export interface Checkpoint {
@@ -332,4 +346,34 @@ export interface UpdateInfo {
   checked_at: string;
   from_cache: boolean;
   error: string | null;
+}
+
+export type StreamMode =
+  | "connecting"
+  | "live"
+  | "reconnecting"
+  | "polling_fallback"
+  | "offline";
+
+export interface StreamStateSnapshot {
+  mode: StreamMode;
+  attempt: number;
+  reason: string | null;
+  epoch: string | null;
+  last_event_seq: number;
+  last_frame_at: string | null;
+  last_sync_at: string | null;
+  next_retry_at: string | null;
+  last_error: string | null;
+}
+
+export interface SyncSnapshot {
+  epoch: string;
+  stream_seq: number;
+  server_version: string;
+  tasks: TaskRecord[];
+  projects: ProjectRecord[];
+  providers: ProviderHealthRecord[];
+  active_sessions: Record<string, LiveSessionSnapshot>;
+  conflicts: Record<string, TaskConflictInfo>;
 }
