@@ -272,6 +272,11 @@ export function useSteadloopStream(options: UseSteadloopStreamOptions = {}) {
                   updated.phase = "calling_tool";
                   updated.current_activity = item.kind.tool_name;
                   updated.tool_calls_count += 1;
+                } else if (item.kind.type === "check_started") {
+                  updated.phase = "waiting";
+                  updated.current_activity = `Steadloop runs ${item.kind.command}`;
+                } else if (item.kind.type === "check_finished") {
+                  updated.current_activity = `${item.kind.run.command}: ${item.kind.run.summary}`;
                 }
                 next[item.task_id] = updated;
                 changed = true;

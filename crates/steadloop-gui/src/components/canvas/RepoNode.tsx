@@ -15,6 +15,7 @@ import {
   Terminal,
 } from "lucide-react";
 import type { RepoNodeData } from "./layout";
+import { ProjectChecks } from "./ProjectChecks";
 
 export const RepoNode = memo(function RepoNode({ data }: NodeProps) {
   const d = data as RepoNodeData;
@@ -345,6 +346,10 @@ export const RepoNode = memo(function RepoNode({ data }: NodeProps) {
             </button>
           )}
         </div>
+      )}
+
+      {d.project && (
+        <ProjectChecks project={d.project} onSave={d.onSetProjectChecks} />
       )}
     </div>
   );
