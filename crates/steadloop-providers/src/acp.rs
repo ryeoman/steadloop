@@ -60,13 +60,13 @@ impl AcpAdapter {
     fn build_command(&self, cwd: &Path, allow_api_fallback: bool, depth: u32) -> Command {
         let settings = &self.agent.settings;
         let mut cmd = Command::new(&settings.command);
-        cmd.args(&settings.args).current_dir(cwd);
+        cmd.args(settings.launch_args()).current_dir(cwd);
         if !(allow_api_fallback && settings.billing == AgentBilling::Api) {
             for key in api_keys_in(std::env::vars_os().map(|(key, _)| key)) {
                 cmd.env_remove(key);
             }
         }
-        cmd.envs(&settings.env)
+        cmd.envs(settings.launch_env())
             .env(steadloop_core::DELEGATION_DEPTH_ENV, depth.to_string());
         cmd
     }

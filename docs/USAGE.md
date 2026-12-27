@@ -195,6 +195,7 @@ For any other agent, write `~/.steadloop/agents/<id>.toml` yourself. The file na
 | `resume` | The command that continues a session by hand. Must contain `{session_id}`. |
 | `silence_limit_secs` | How long the agent may make no progress while no tool is running, before the task moves to another agent. Default 180. |
 | `[env]` | Extra environment variables for the agent. |
+| `[without_shell]` | Extra `args` and `env` that hide the agent's shell tool. Used only while `shell_commands` is `"deny"`. Many agents end their run as soon as a command is refused, so set this if the agent can hide the tool. |
 
 To pick models, add a `[models.<id>]` section to `~/.steadloop/config.toml`. The values must be ones that the agent offers.
 

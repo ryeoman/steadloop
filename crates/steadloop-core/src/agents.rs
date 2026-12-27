@@ -48,6 +48,19 @@ pub struct AgentSettings {
     pub silence_limit_secs: u64,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Added to the launch while `shell_commands` is "deny", to hide the shell from the model.
+    /// Many agents end their run as soon as a command is refused.
+    #[serde(default)]
+    pub without_shell: ExtraLaunch,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraLaunch {
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -84,6 +97,25 @@ impl AgentDefinition {
 }
 
 impl AgentSettings {
+    pub fn launch_args(&self) -> impl Iterator<Item = &String> {
+        self.args.iter().chain(
+            self.extra_launch()
+                .into_iter()
+                .flat_map(|extra| &extra.args),
+        )
+    }
+
+    /// Later entries replace earlier ones with the same name.
+    pub fn launch_env(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.env
+            .iter()
+            .chain(self.extra_launch().into_iter().flat_map(|extra| &extra.env))
+    }
+
+    fn extra_launch(&self) -> Option<&ExtraLaunch> {
+        (self.shell_commands == ShellCommands::Deny).then_some(&self.without_shell)
+    }
+
     fn check(&self) -> Result<(), String> {
         if self.command.trim().is_empty() {
             return Err("`command` is empty".to_string());
@@ -96,7 +128,7 @@ impl AgentSettings {
         {
             return Err(format!("`resume` must contain {SESSION_ID_PLACEHOLDER}"));
         }
-        for key in self.env.keys() {
+        for key in self.env.keys().chain(self.without_shell.env.keys()) {
             if key.starts_with("STEADLOOP_") {
                 return Err(format!(
                     "`env` can't set {key}, which Steadloop uses itself"
@@ -220,6 +252,28 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_is_hidden_only_while_it_is_denied() {
+        let raw = format!(
+            "{MINIMAL}args = [\"acp\"]\n[env]\nA = \"ask\"\n\
+             [without_shell]\nargs = [\"--no-shell\"]\nenv = {{ A = \"deny\" }}\n"
+        );
+        let launch = |raw: &str| {
+            let settings = parse("x.toml", raw).unwrap().settings;
+            let env: BTreeMap<_, _> = settings.launch_env().collect();
+            let value = env[&"A".to_string()].clone();
+            (settings.launch_args().cloned().collect::<Vec<_>>(), value)
+        };
+        assert_eq!(
+            launch(&raw),
+            (vec!["acp".into(), "--no-shell".into()], "deny".into())
+        );
+        assert_eq!(
+            launch(&format!("shell_commands = \"allow\"\n{raw}")),
+            (vec!["acp".into()], "ask".into())
+        );
+    }
+
+    #[test]
     fn mistakes_are_refused_with_a_reason() {
         for (file, extra, expected) in [
             ("claude.toml", "", "reserved"),
@@ -229,7 +283,7 @@ mod tests {
             ("x.toml", "[env]\nOPENAI_API_KEY = \"k\"", "billing"),
             (
                 "x.toml",
-                "[env]\nSTEADLOOP_DELEGATION_DEPTH = \"0\"",
+                "[without_shell.env]\nSTEADLOOP_DELEGATION_DEPTH = \"0\"",
                 "STEADLOOP_",
             ),
         ] {

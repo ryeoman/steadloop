@@ -7,6 +7,10 @@ billing = "subscription"
 shell_commands = "deny"
 resume = "opencode --session {session_id}"
 
-[env]
 # OpenCode runs commands and edits files without asking unless it is told to ask.
-OPENCODE_CONFIG_CONTENT = '{"permission":{"edit":"ask","bash":"ask","webfetch":"ask"}}'
+[env]
+OPENCODE_CONFIG_CONTENT = '{"permission":{"edit":"ask","bash":"ask","webfetch":"deny","external_directory":"deny"}}'
+
+# Hides the shell tool while shell_commands is "deny". OpenCode ends its run when it is refused.
+[without_shell.env]
+OPENCODE_CONFIG_CONTENT = '{"permission":{"edit":"ask","bash":"deny","webfetch":"deny","external_directory":"deny"}}'
