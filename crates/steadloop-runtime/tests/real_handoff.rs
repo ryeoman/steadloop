@@ -85,6 +85,10 @@ async fn real_handoff() {
     for f in &files {
         println!("{f}: {:?}", std::fs::read_to_string(wt.join(f)));
     }
+    // Shows whether the first agent wrote its progress notes, and what the second one was told.
+    for cp in engine.storage.list_checkpoints(&task.id).unwrap() {
+        println!("CHECKPOINT PROGRESS {:#?}", cp.progress);
+    }
     println!("WORKTREE STATUS\n{}", git(&wt, &["status", "--porcelain"]));
     println!("MAIN STATUS\n{}", git(&p, &["status", "--porcelain"]));
     for x in engine.storage.list_executions(Some(&task.id)).unwrap() {

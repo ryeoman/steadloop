@@ -107,6 +107,7 @@ pub fn progress_from_events(events: &[AgentEvent], criteria: &[String]) -> Check
             AgentEventKind::ToolCallFinished {
                 call_id,
                 ok,
+                output_summary,
                 test_results,
                 ..
             } => {
@@ -114,7 +115,8 @@ pub fn progress_from_events(events: &[AgentEvent], criteria: &[String]) -> Check
                     && (is_test_command(&command)
                         || (test_results.is_some() && !only_reads_files(&command)))
                 {
-                    let (outcome, summary) = judge_test_run(&command, *ok, test_results.as_ref());
+                    let (outcome, summary) =
+                        judge_test_run(&command, *ok, output_summary, test_results.as_ref());
                     record_test_run(
                         &mut progress,
                         event,
@@ -258,10 +260,20 @@ fn record_test_run(
     }
 }
 
-fn judge_test_run(command: &str, ok: bool, counts: Option<&TestSummary>) -> (TestOutcome, String) {
+fn judge_test_run(
+    command: &str,
+    ok: bool,
+    output: &str,
+    counts: Option<&TestSummary>,
+) -> (TestOutcome, String) {
     match counts {
         Some(c) if c.failed > 0 || !ok => (TestOutcome::Failed, c.summary.clone()),
         Some(c) => (TestOutcome::Passed, c.summary.clone()),
+        // Headless agents may only edit files unless the user's own rules allow more.
+        None if !ok && was_denied(output) => (
+            TestOutcome::Unknown,
+            "the agent was not allowed to run this command".into(),
+        ),
         None if !ok => (
             TestOutcome::Failed,
             "the command failed without reporting test counts".into(),
@@ -276,6 +288,15 @@ fn judge_test_run(command: &str, ok: bool, counts: Option<&TestSummary>) -> (Tes
             "exit status 0, no test counts in the output".into(),
         ),
     }
+}
+
+fn was_denied(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    // A test may itself hit a file it can't read, so an exit code means that the command ran.
+    !output.starts_with("exit code")
+        && ["requires approval", "permission", "denied"]
+            .iter()
+            .any(|w| output.contains(w))
 }
 
 enum Note {
@@ -655,6 +676,32 @@ mod tests {
             &[],
         );
         assert_eq!(p.last_test_results[0].outcome, TestOutcome::Failed);
+    }
+
+    #[test]
+    fn a_denied_test_command_is_not_a_test_failure() {
+        for (output, expected) in [
+            ("This command requires approval", TestOutcome::Unknown),
+            ("permission denied", TestOutcome::Unknown),
+            ("Exit code 1 open: Permission denied", TestOutcome::Failed),
+            ("error[E0308]: mismatched types", TestOutcome::Failed),
+        ] {
+            let p = progress_from_events(
+                &events(vec![vec![
+                    start("1", "Bash", Some("cargo test")),
+                    AgentEventKind::ToolCallFinished {
+                        call_id: Some("1".into()),
+                        tool_name: "Bash".into(),
+                        ok: false,
+                        output_summary: output.into(),
+                        duration_ms: None,
+                        test_results: None,
+                    },
+                ]]),
+                &[],
+            );
+            assert_eq!(p.last_test_results[0].outcome, expected, "{output}");
+        }
     }
 
     #[test]
