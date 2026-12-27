@@ -1,7 +1,7 @@
 pub mod event_hub;
 pub mod scheduler;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use event_hub::{EventHub, SubscriptionInit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2073,7 +2073,12 @@ impl RuntimeEngine {
                 .clone()
                 .unwrap_or_else(|| format!("execution failed with {fk:?}"));
 
-            self.update_health_on_failure(&decision.provider, fk, &err_msg)?;
+            self.update_health_on_failure(
+                &decision.provider,
+                fk,
+                &err_msg,
+                result.limit_resets_at,
+            )?;
 
             if fk == FailureKind::TransientNetwork
                 && transient_retries_on_current < self.config.max_transient_retries
@@ -2174,6 +2179,7 @@ impl RuntimeEngine {
         provider: &ProviderId,
         fk: FailureKind,
         err_msg: &str,
+        limit_resets_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         let _guard = self
             .commit_publish_lock
@@ -2190,8 +2196,11 @@ impl RuntimeEngine {
         match fk {
             FailureKind::RateLimit => {
                 h.state = ProviderState::RateLimited;
-                let cooldown_secs = self.config.rate_limit_cooldown_secs.max(30) as i64;
-                h.cooldown_until = Some(Utc::now() + chrono::Duration::seconds(cooldown_secs));
+                h.cooldown_until = Some(cooldown_end(
+                    Utc::now(),
+                    limit_resets_at,
+                    self.config.rate_limit_cooldown_secs,
+                ));
             }
             FailureKind::AuthError => {
                 h.state = ProviderState::AuthRequired;
@@ -2219,6 +2228,21 @@ impl RuntimeEngine {
     }
 }
 
+/// Waits until the limit resets, and for the configured time when that is unknown. A time that has
+/// passed, or is further off than any subscription window, is treated as unknown.
+fn cooldown_end(
+    now: DateTime<Utc>,
+    limit_resets_at: Option<DateTime<Utc>>,
+    default_secs: u64,
+) -> DateTime<Utc> {
+    let soonest = now + chrono::Duration::seconds(30);
+    limit_resets_at
+        .filter(|at| *at > now && *at <= now + chrono::Duration::days(MAX_LIMIT_DAYS))
+        .unwrap_or_else(|| now + chrono::Duration::seconds(default_secs as i64))
+        .max(soonest)
+}
+
+const MAX_LIMIT_DAYS: i64 = 31;
 const MAX_EVENT_FIELD_BYTES: usize = 16_384;
 
 fn clean_field(s: &str) -> String {
@@ -2908,6 +2932,7 @@ mod tests {
                 &ProviderId::ClaudeCode,
                 FailureKind::AuthError,
                 "token expired",
+                None,
             )
             .unwrap();
         let refreshed = engine.refresh_provider_health().await.unwrap();
@@ -2934,6 +2959,7 @@ mod tests {
                 &ProviderId::ClaudeCode,
                 FailureKind::BillingError,
                 "quota exceeded",
+                None,
             )
             .unwrap();
         let refreshed = engine.refresh_provider_health().await.unwrap();
@@ -3406,6 +3432,21 @@ mod tests {
         assert!(engine.active_runs.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn cooldown_lasts_until_the_limit_resets() {
+        let now = Utc::now();
+        let after = |secs: i64| now + chrono::Duration::seconds(secs);
+        for (reset, expected) in [
+            (Some(after(3 * 3600)), after(3 * 3600)),
+            (Some(after(2)), after(30)),
+            (None, after(300)),
+            (Some(after(-60)), after(300)),
+            (Some(after(400 * 86_400)), after(300)),
+        ] {
+            assert_eq!(cooldown_end(now, reset, 300), expected, "{reset:?}");
+        }
+    }
+
     #[tokio::test]
     async fn i1_rate_limit_enforces_30s_cooldown_floor_and_i2_audit_logs() {
         let home = tempfile::TempDir::new().unwrap();
@@ -3415,7 +3456,7 @@ mod tests {
 
         let engine = RuntimeEngine::new(cfg, storage, Vec::new());
         engine
-            .update_health_on_failure(&ProviderId::ClaudeCode, FailureKind::RateLimit, "429")
+            .update_health_on_failure(&ProviderId::ClaudeCode, FailureKind::RateLimit, "429", None)
             .unwrap();
         let health = engine
             .storage

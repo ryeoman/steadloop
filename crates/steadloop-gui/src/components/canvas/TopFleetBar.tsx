@@ -45,6 +45,9 @@ function formatCooldown(iso: string | null, nowMs: number): string | null {
   if (diff <= 0) return null;
   const secs = Math.ceil(diff / 1000);
   const mins = Math.floor(secs / 60);
+  const hours = Math.floor(mins / 60);
+  if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  if (hours > 0) return `${hours}h ${mins % 60}m`;
   return mins > 0 ? `${mins}m ${secs % 60}s` : `${secs}s`;
 }
 

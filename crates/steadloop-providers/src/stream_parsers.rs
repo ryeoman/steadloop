@@ -1,4 +1,5 @@
 use crate::failure::{ReportedError, as_status};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use steadloop_core::{
@@ -185,6 +186,8 @@ pub struct ClaudeStreamParser {
     pub usage: Option<UsageMetadata>,
     /// Error the CLI reported for this run. Never holds text written by the agent.
     pub reported_error: Option<ReportedError>,
+    /// When the subscription limit that refused the last request ends.
+    pub limit_resets_at: Option<DateTime<Utc>>,
     /// The agent has replied or called a tool.
     pub agent_started: bool,
     saw_stream_deltas: bool,
@@ -217,6 +220,9 @@ impl ClaudeStreamParser {
         }
 
         let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "rate_limit_event" {
+            self.track_rate_limit(&val);
+        }
         match kind {
             "system" => {
                 let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
@@ -353,6 +359,17 @@ impl ClaudeStreamParser {
             }
             _ => vec![],
         }
+    }
+
+    /// Claude also sends this event while requests are allowed, with the end of the current window.
+    fn track_rate_limit(&mut self, val: &Value) {
+        let info = val.get("rate_limit_info");
+        let field = |key: &str| info.and_then(|i| i.get(key));
+        let rejected = field("status").and_then(|v| v.as_str()) == Some("rejected");
+        self.limit_resets_at = field("resetsAt")
+            .and_then(|v| v.as_i64())
+            .filter(|_| rejected)
+            .and_then(|secs| DateTime::from_timestamp(secs, 0));
     }
 
     /// Claude delivers API errors as an assistant message with a top-level `error` category. A
