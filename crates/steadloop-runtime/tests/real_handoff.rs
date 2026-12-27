@@ -1,7 +1,7 @@
 //! Hands one task from one real, signed-in agent CLI to another. Uses subscription quota, so it
 //! only runs on request:
 //! `FIRST=claude SECOND=codex cargo test -p steadloop-runtime --test real_handoff -- --ignored --nocapture`
-//! `FIRST` and `SECOND` accept `claude`, `codex` and `agy`.
+//! `FIRST` and `SECOND` accept `claude`, `codex`, `agy`, and the id of any ready-made agent file.
 
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 use steadloop_core::*;
@@ -9,7 +9,7 @@ use steadloop_providers::*;
 use steadloop_runtime::RuntimeEngine;
 use steadloop_storage::Storage;
 
-fn provider(name: &str) -> (ProviderId, Arc<dyn AgentProvider>) {
+fn provider(name: &str, home: &Path) -> (ProviderId, Arc<dyn AgentProvider>) {
     match name {
         "claude" => (
             ProviderId::ClaudeCode,
@@ -20,7 +20,15 @@ fn provider(name: &str) -> (ProviderId, Arc<dyn AgentProvider>) {
             ProviderId::Antigravity,
             Arc::new(AntigravityAdapter::default()),
         ),
-        other => panic!("unknown agent: {other}"),
+        // Goes through a file on disk, as it does for a user.
+        added => {
+            let template = agent_template(added).expect("a built-in or ready-made agent");
+            std::fs::create_dir_all(agents_dir(home)).unwrap();
+            std::fs::write(agents_dir(home).join(format!("{added}.toml")), template).unwrap();
+            let id = ProviderId::parse(added);
+            let agent = AgentFiles::load(home).get(&id).unwrap().clone();
+            (id, Arc::new(acp::AcpAdapter::new(agent)))
+        }
     }
 }
 
@@ -47,8 +55,8 @@ async fn real_handoff() {
     git(&p, &["add", "."]);
     git(&p, &["commit", "-m", "init"]);
 
-    let (a, pa) = provider(&first);
-    let (b, pb) = provider(&second);
+    let (a, pa) = provider(&first, home.path());
+    let (b, pb) = provider(&second, home.path());
     let mut cfg = SteadloopConfig::for_home(home.path());
     cfg.execution_timeout_secs = 300;
     let storage = Storage::open(&cfg.db_path).unwrap();
