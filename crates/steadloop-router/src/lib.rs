@@ -121,10 +121,22 @@ impl TaskRouter {
             ],
         };
 
-        let chosen = preferred_order
-            .into_iter()
-            .find_map(|pid| available.iter().find(|h| h.provider == pid).copied())
-            .unwrap_or(available[0]);
+        let by_preference = preferred_order
+            .iter()
+            .filter_map(|pid| available.iter().find(|h| h.provider == *pid))
+            .chain(
+                available
+                    .iter()
+                    .filter(|h| !preferred_order.contains(&h.provider)),
+            )
+            .copied();
+        // An agent that can't run tests hands in unchecked work, so it is the last choice for
+        // changing code, unless the user asked for it.
+        let needs_commands = task.role.expects_file_changes()
+            && task.routing_policy != RoutingPolicy::PreferAntigravity;
+        let chosen = by_preference
+            .min_by_key(|h| needs_commands && !can_run_commands(&h.provider))
+            .expect("available is not empty");
 
         let model = self.select_model(&chosen.provider, task.role, task.complexity);
         Ok(RouteDecision {
@@ -158,6 +170,12 @@ impl TaskRouter {
         }
         profile.default_model.clone()
     }
+}
+
+/// Whether the agent can run shell commands, such as tests, without a person to approve them.
+/// `agy -p` ends the whole run when a command is denied, so its adapter forbids commands.
+fn can_run_commands(provider: &ProviderId) -> bool {
+    *provider != ProviderId::Antigravity
 }
 
 fn classify_unavailability(
@@ -266,6 +284,44 @@ mod tests {
         let decision = router.select_provider(&task, &[claude, agy], &[]).unwrap();
         assert_eq!(decision.provider, ProviderId::Antigravity);
         assert_eq!(decision.model, None);
+    }
+
+    #[test]
+    fn code_changes_go_to_agents_that_can_run_tests() {
+        use ProviderId::{Antigravity, ClaudeCode, Codex, Custom};
+        let pick = |role, policy, providers: &[ProviderId]| {
+            let health: Vec<_> = providers
+                .iter()
+                .map(|p| {
+                    let mut h = ProviderHealthRecord::unknown(p.clone());
+                    h.state = ProviderState::Available;
+                    h
+                })
+                .collect();
+            let task = dummy_task(role, TaskComplexity::Medium, policy);
+            TaskRouter::new()
+                .select_provider(&task, &health, &[])
+                .unwrap()
+                .provider
+        };
+        let balanced = RoutingPolicy::Balanced;
+        let all = [Antigravity, ClaudeCode, Codex];
+        assert_eq!(pick(AgentRole::Coder, balanced, &all), ClaudeCode);
+        for other in [Codex, Custom("mine".into())] {
+            for policy in [balanced, RoutingPolicy::PreferClaude] {
+                let two = [Antigravity, other.clone()];
+                assert_eq!(pick(AgentRole::Tester, policy, &two), other);
+            }
+        }
+        assert_eq!(
+            pick(AgentRole::Coder, balanced, &[Antigravity]),
+            Antigravity
+        );
+        assert_eq!(pick(AgentRole::Reviewer, balanced, &all), Antigravity);
+        assert_eq!(
+            pick(AgentRole::Coder, RoutingPolicy::PreferAntigravity, &all),
+            Antigravity
+        );
     }
 
     #[test]
