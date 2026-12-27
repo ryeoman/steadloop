@@ -507,7 +507,7 @@ export function TaskInspector({
                 <span
                   className="badge"
                   style={{
-                    background: "var(--bg-elevated)",
+                    background: "var(--bg-surface)",
                     color: "var(--text-secondary)",
                     border: "1px solid var(--border-subtle)",
                   }}
