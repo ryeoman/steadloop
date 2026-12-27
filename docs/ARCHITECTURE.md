@@ -137,7 +137,7 @@ Callers specify a role rather than a model or provider:
 
 ### Routing Policies (`steadloop-router`)
 - `BALANCED` *(default)*: Distributes work across available subscriptions by capability (e.g., Claude for architecture, planning and code changes, Antigravity for review and research when both are active).
-- Roles that change code (`coder`, `debugger`, `tester`, `integrator`) go to an agent that can run tests. Antigravity can't run commands unattended, so it is their last choice under every policy except `PREFER_ANTIGRAVITY`.
+- Roles that change code (`coder`, `debugger`, `tester`, `integrator`) go to an agent that can run tests. Antigravity can't run commands unattended, and an added agent only can with `shell_commands = "allow"`. Agents that can't are the last choice for these roles under every policy except `PREFER_ANTIGRAVITY`.
 - `PREFER_CLAUDE` / `PREFER_ANTIGRAVITY`: Prefers the named provider, failing over only when unavailable.
 - `BEST_AVAILABLE`: Selects the highest-capability available model across active providers.
 - `LOWEST_ESTIMATED_COST`: Selects the lightest suitable model for routine tasks.

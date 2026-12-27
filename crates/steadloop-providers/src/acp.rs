@@ -124,6 +124,10 @@ impl AgentProvider for AcpAdapter {
         self.agent.id.clone()
     }
 
+    fn can_run_commands(&self) -> bool {
+        self.agent.settings.shell_commands == ShellCommands::Allow
+    }
+
     async fn detect(&self) -> bool {
         which_exists(&self.agent.settings.command)
     }

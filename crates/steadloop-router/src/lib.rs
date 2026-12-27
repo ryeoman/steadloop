@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use steadloop_core::{
     AgentRole, BlockedReason, ModelProfileConfig, ProviderHealthRecord, ProviderId, ProviderState,
     Result, RoutingPolicy, SteadloopError, TaskComplexity, TaskRecord,
@@ -14,6 +14,7 @@ pub struct RouteDecision {
 #[derive(Debug, Default, Clone)]
 pub struct TaskRouter {
     models: HashMap<String, ModelProfileConfig>,
+    without_commands: HashSet<ProviderId>,
 }
 
 impl TaskRouter {
@@ -22,7 +23,16 @@ impl TaskRouter {
     }
 
     pub fn with_models(models: HashMap<String, ModelProfileConfig>) -> Self {
-        Self { models }
+        Self {
+            models,
+            ..Self::default()
+        }
+    }
+
+    /// The agents that can't run commands, such as tests, on their own.
+    pub fn without_commands(mut self, providers: impl IntoIterator<Item = ProviderId>) -> Self {
+        self.without_commands = providers.into_iter().collect();
+        self
     }
 
     pub fn select_provider(
@@ -135,7 +145,7 @@ impl TaskRouter {
         let needs_commands = task.role.expects_file_changes()
             && task.routing_policy != RoutingPolicy::PreferAntigravity;
         let chosen = by_preference
-            .min_by_key(|h| needs_commands && !can_run_commands(&h.provider))
+            .min_by_key(|h| needs_commands && self.without_commands.contains(&h.provider))
             .expect("available is not empty");
 
         let model = self.select_model(&chosen.provider, task.role, task.complexity);
@@ -170,12 +180,6 @@ impl TaskRouter {
         }
         profile.default_model.clone()
     }
-}
-
-/// Whether the agent can run shell commands, such as tests, without a person to approve them.
-/// `agy -p` ends the whole run when a command is denied, so its adapter forbids commands.
-fn can_run_commands(provider: &ProviderId) -> bool {
-    *provider != ProviderId::Antigravity
 }
 
 fn classify_unavailability(
@@ -300,6 +304,7 @@ mod tests {
                 .collect();
             let task = dummy_task(role, TaskComplexity::Medium, policy);
             TaskRouter::new()
+                .without_commands([Antigravity, Custom("edits-only".into())])
                 .select_provider(&task, &health, &[])
                 .unwrap()
                 .provider
@@ -313,6 +318,10 @@ mod tests {
                 assert_eq!(pick(AgentRole::Tester, policy, &two), other);
             }
         }
+        let edits_only = Custom("edits-only".into());
+        let two = [edits_only.clone(), Custom("mine".into())];
+        assert_eq!(pick(AgentRole::Coder, balanced, &two), two[1]);
+        assert_eq!(pick(AgentRole::Reviewer, balanced, &two), edits_only);
         assert_eq!(
             pick(AgentRole::Coder, balanced, &[Antigravity]),
             Antigravity

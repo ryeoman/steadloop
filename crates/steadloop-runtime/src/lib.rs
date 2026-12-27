@@ -78,7 +78,9 @@ impl RuntimeEngine {
         for p in providers {
             map.insert(p.id(), p);
         }
-        let router = TaskRouter::with_models(config.models.clone());
+        let without_commands = map.values().filter(|p| !p.can_run_commands());
+        let router = TaskRouter::with_models(config.models.clone())
+            .without_commands(without_commands.map(|p| p.id()));
         let event_hub = EventHub::new(config.sse_ring_buffer_size.max(1));
         let (event_bus, _) = broadcast::channel(512);
         Self {

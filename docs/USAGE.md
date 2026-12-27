@@ -218,7 +218,7 @@ For any other agent, write `~/.steadloop/agents/<id>.toml` yourself. The file na
 | `name` | The agent's name. Required. |
 | `command`, `args` | The program that speaks ACP: a name on `PATH`, or a full path. `command` is required. |
 | `billing` | `"subscription"` or `"api"`. Required. An `"api"` agent stays off unless `billing.allow_api_fallback` is on. |
-| `shell_commands` | `"deny"` (default) or `"allow"`. With `"deny"`, the agent can't run tests. |
+| `shell_commands` | `"deny"` (default) or `"allow"`. With `"deny"`, the agent can't run tests, so it is a last choice for tasks that change code. |
 | `resume` | The command that continues a session by hand. Must contain `{session_id}`. |
 | `silence_limit_secs` | How long the agent may make no progress while no tool is running, before the task moves to another agent. Default 180. |
 | `[env]` | Extra environment variables for the agent. |
