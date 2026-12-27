@@ -2586,9 +2586,12 @@ fn handoff_section(cp: &Checkpoint) -> String {
         cp.error_summary.as_deref().unwrap_or("unknown"),
     );
 
-    out.push_str("\nWork Reported Done:\n");
+    // Real agents write a note some time after the edit, or save their notes for the end.
+    out.push_str(
+        "\nWork Reported Done (may be incomplete; the files listed below can hold more):\n",
+    );
     if cp.progress.completed_steps.is_empty() {
-        out.push_str("- nothing was reported; rely on the diff\n");
+        out.push_str("- nothing was reported\n");
     }
     for step in &cp.progress.completed_steps {
         out.push_str(&format!("- {step}\n"));

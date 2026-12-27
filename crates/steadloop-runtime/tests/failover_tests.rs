@@ -621,6 +621,7 @@ async fn mid_task_handoffs_carry_work_tests_and_criteria_to_every_later_agent() 
     for prompt in [&codex.seen_prompts()[0], &agy.seen_prompts()[0]] {
         for expected in [
             "HANDOFF CHECKPOINT",
+            "may be incomplete",
             "- added the parser\n",
             "- FAILED: `cargo test` (2 passed, 1 failed; failing: cli::help)\n",
             "1. MET: parser works (parser tests pass)\n",
