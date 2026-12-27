@@ -43,7 +43,7 @@ impl WorktreeManager {
     }
 
     pub fn is_repo_dirty(&self, repo_path: &Path) -> Result<bool> {
-        let out = run_git(repo_path, &["status", "--porcelain"])?;
+        let out = run_git(repo_path, &["status", "--porcelain", "-uall"])?;
         Ok(out.lines().any(|line| {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -54,7 +54,8 @@ impl WorktreeManager {
             } else {
                 trimmed
             };
-            path_part != ".steadloop" && !path_part.starts_with(".steadloop/")
+            path_part != ".steadloop/worktrees"
+                && !path_part.starts_with(".steadloop/worktrees/")
         }))
     }
 
@@ -245,9 +246,17 @@ impl WorktreeManager {
         }
 
         let base_branch = resolve_base_branch(repo_path, base_branch)?;
-        let task_branch = run_git(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])?
+        let task_branch = run_git(worktree_path, &["symbolic-ref", "--short", "HEAD"])
+            .map_err(|_| {
+                SteadloopError::Worktree("task worktree is in detached HEAD state".to_string())
+            })?
             .trim()
             .to_string();
+        if task_branch.is_empty() || task_branch == "HEAD" {
+            return Err(SteadloopError::Worktree(
+                "task worktree is in detached HEAD state".to_string(),
+            ));
+        }
 
         let rev_range = format!("{base_branch}...{task_branch}");
         let counts_out = run_git(repo_path, &["rev-list", "--left-right", "--count", &rev_range])?;
@@ -285,7 +294,18 @@ impl WorktreeManager {
                 SteadloopError::Worktree(format!("failed to run git merge-tree: {e}"))
             })?;
 
-        let has_conflicts = !merge_tree_out.status.success();
+        let has_conflicts = match merge_tree_out.status.code() {
+            Some(0) => false,
+            Some(1) => true,
+            other => {
+                let stderr = String::from_utf8_lossy(&merge_tree_out.stderr);
+                return Err(SteadloopError::Worktree(format!(
+                    "git merge-tree failed (exit {:?}): {}",
+                    other,
+                    stderr.trim()
+                )));
+            }
+        };
         let mut conflict_files = Vec::new();
         if has_conflicts {
             let stdout = String::from_utf8_lossy(&merge_tree_out.stdout);
@@ -304,16 +324,6 @@ impl WorktreeManager {
                         {
                             conflict_files.push(file.to_string());
                         }
-                    }
-                }
-            }
-            if conflict_files.is_empty()
-                && let Ok(changed) = run_git(repo_path, &["diff", "--name-only", &rev_range])
-            {
-                for line in changed.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        conflict_files.push(trimmed.to_string());
                     }
                 }
             }
@@ -390,7 +400,7 @@ impl WorktreeManager {
 
         if strategy == IntegrationStrategy::ExportPatch {
             let rev_range = format!("{}...{}", check.base_branch, check.task_branch);
-            let mut patch = run_git(repo_path, &["diff", &rev_range]).unwrap_or_default();
+            let mut patch = run_git(repo_path, &["diff", &rev_range])?;
             if check.worktree_dirty {
                 let wt_diff = self.full_diff(worktree_path)?;
                 if !wt_diff.full_diff.is_empty() {
@@ -420,6 +430,13 @@ impl WorktreeManager {
             ));
         }
 
+        if strategy == IntegrationStrategy::MergeFfOnly && !check.can_ff {
+            return Err(SteadloopError::Conflict(format!(
+                "cannot fast-forward '{}' onto '{}'",
+                check.task_branch, check.base_branch
+            )));
+        }
+
         let current_repo_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])?
             .trim()
             .to_string();
@@ -430,6 +447,7 @@ impl WorktreeManager {
             )));
         }
 
+        let mut pre_commit_sha: Option<String> = None;
         if check.worktree_dirty {
             let msg = commit_uncommitted_message
                 .map(str::trim)
@@ -440,13 +458,36 @@ impl WorktreeManager {
                             .to_string(),
                     )
                 })?;
+            let sha = run_git(worktree_path, &["rev-parse", "HEAD"])?
+                .trim()
+                .to_string();
             run_git(worktree_path, &["add", "-A"])?;
-            run_git(worktree_path, &["commit", "-m", msg])?;
+            if let Err(e) = run_git(worktree_path, &["commit", "-m", msg]) {
+                let _ = run_git(worktree_path, &["reset", "--mixed", &sha]);
+                return Err(e);
+            }
+            pre_commit_sha = Some(sha);
         }
 
-        let recheck =
-            self.integration_check(repo_path, worktree_path, Some(&check.base_branch))?;
+        let rollback_temp_commit = |sha: Option<&str>| {
+            if let Some(sha) = sha {
+                let _ = run_git(worktree_path, &["reset", "--mixed", sha]);
+            }
+        };
+
+        let recheck = match self.integration_check(
+            repo_path,
+            worktree_path,
+            Some(&check.base_branch),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                rollback_temp_commit(pre_commit_sha.as_deref());
+                return Err(e);
+            }
+        };
         if recheck.has_conflicts {
+            rollback_temp_commit(pre_commit_sha.as_deref());
             return Err(SteadloopError::Conflict(format!(
                 "merge conflicts detected with {}: {}",
                 recheck.base_branch,
@@ -454,24 +495,35 @@ impl WorktreeManager {
             )));
         }
         if strategy == IntegrationStrategy::MergeFfOnly && !recheck.can_ff {
+            rollback_temp_commit(pre_commit_sha.as_deref());
             return Err(SteadloopError::Conflict(format!(
                 "cannot fast-forward '{}' onto '{}'",
                 recheck.task_branch, recheck.base_branch
             )));
         }
+        if recheck.ahead_count == 0 {
+            rollback_temp_commit(pre_commit_sha.as_deref());
+            return Err(SteadloopError::Conflict(
+                "nothing to merge: task branch has no commits ahead of base branch".to_string(),
+            ));
+        }
 
-        match strategy {
+        let merge_res = match strategy {
             IntegrationStrategy::MergeFfOnly => {
-                run_git(repo_path, &["merge", "--ff-only", &recheck.task_branch])?;
+                run_git(repo_path, &["merge", "--ff-only", &recheck.task_branch])
             }
             IntegrationStrategy::MergeNoFf => {
                 let merge_msg = format!("Merge {}", recheck.task_branch);
                 run_git(
                     repo_path,
                     &["merge", "--no-ff", "-m", &merge_msg, &recheck.task_branch],
-                )?;
+                )
             }
             IntegrationStrategy::ExportPatch => unreachable!(),
+        };
+        if let Err(e) = merge_res {
+            rollback_temp_commit(pre_commit_sha.as_deref());
+            return Err(e);
         }
 
         let head_sha = run_git(repo_path, &["rev-parse", "HEAD"])?
@@ -534,6 +586,11 @@ impl WorktreeManager {
 
 fn resolve_base_branch(repo_path: &Path, base_branch: Option<&str>) -> Result<String> {
     if let Some(b) = base_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        if b.starts_with('-') {
+            return Err(SteadloopError::Worktree(format!(
+                "invalid base branch name: '{b}'"
+            )));
+        }
         return Ok(b.to_string());
     }
     if let Ok(head) = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
@@ -845,5 +902,89 @@ mod tests {
         assert!(res.removed_worktree);
         assert!(res.deleted_branch);
         assert!(!info.worktree_path.exists());
+    }
+
+    #[test]
+    fn conflicting_dirty_worktree_merge_rolls_back_temp_commit() {
+        let repo = init_repo();
+        let mgr = WorktreeManager::new();
+        let tid = TaskId::new();
+        let info = mgr
+            .ensure_task_worktree(repo.path(), &tid, Some("main"))
+            .unwrap();
+
+        // Advance main with a conflicting edit to README.md
+        std::fs::write(repo.path().join("README.md"), "# main conflicting\n").unwrap();
+        run_git(repo.path(), &["add", "README.md"]).unwrap();
+        run_git(repo.path(), &["commit", "-m", "main edit"]).unwrap();
+
+        // Dirty the worktree with a conflicting edit to README.md
+        std::fs::write(info.worktree_path.join("README.md"), "# task dirty edit\n").unwrap();
+        let pre_commit_sha = run_git(&info.worktree_path, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let err = mgr
+            .integrate_worktree(
+                repo.path(),
+                &info.worktree_path,
+                Some("main"),
+                IntegrationStrategy::MergeNoFf,
+                Some("temp commit"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, SteadloopError::Conflict(_)));
+
+        // Worktree HEAD must still be at pre_commit_sha and edits must remain uncommitted
+        let post_sha = run_git(&info.worktree_path, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(post_sha, pre_commit_sha);
+
+        let status = run_git(&info.worktree_path, &["status", "--porcelain"]).unwrap();
+        assert!(status.contains("README.md"));
+        assert_eq!(
+            std::fs::read_to_string(info.worktree_path.join("README.md")).unwrap(),
+            "# task dirty edit\n"
+        );
+    }
+
+    #[test]
+    fn integration_rejects_detached_head_and_dash_base_branch() {
+        let repo = init_repo();
+        let mgr = WorktreeManager::new();
+        let tid = TaskId::new();
+        let info = mgr
+            .ensure_task_worktree(repo.path(), &tid, Some("main"))
+            .unwrap();
+
+        // Reject base_branch starting with '-'
+        let err = mgr
+            .integration_check(repo.path(), &info.worktree_path, Some("--help"))
+            .unwrap_err();
+        assert!(matches!(err, SteadloopError::Worktree(_)));
+
+        // Detach HEAD in worktree
+        run_git(&info.worktree_path, &["checkout", "--detach", "HEAD"]).unwrap();
+
+        let err = mgr
+            .integration_check(repo.path(), &info.worktree_path, Some("main"))
+            .unwrap_err();
+        assert!(matches!(err, SteadloopError::Worktree(_)));
+        assert!(err.to_string().contains("detached HEAD"));
+
+        let err = mgr
+            .integrate_worktree(
+                repo.path(),
+                &info.worktree_path,
+                Some("main"),
+                IntegrationStrategy::MergeNoFf,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, SteadloopError::Worktree(_)));
+        assert!(err.to_string().contains("detached HEAD"));
     }
 }

@@ -605,14 +605,20 @@ impl RuntimeEngine {
     ) -> Result<IntegrationResult> {
         let task = self.storage.get_task(id)?;
         if !matches!(task.state, TaskState::ReviewRequired | TaskState::Completed) {
-            return Err(SteadloopError::InvalidStateTransition {
-                from: task.state.to_string(),
-                to: "INTEGRATED".to_string(),
-            });
+            return Err(SteadloopError::Conflict(format!(
+                "cannot integrate task {} in state {}; must be REVIEW_REQUIRED or COMPLETED",
+                id, task.state
+            )));
         }
         let wt = task.worktree_path.as_ref().ok_or_else(|| {
             SteadloopError::Worktree(format!("task {} has no worktree_path", id))
         })?;
+
+        let pre_check_dirty = self
+            .worktrees
+            .integration_check(&task.repo_path, wt, task.base_branch.as_deref())
+            .map(|c| c.worktree_dirty)
+            .unwrap_or(false);
 
         let mut result = self.worktrees.integrate_worktree(
             &task.repo_path,
@@ -620,6 +626,16 @@ impl RuntimeEngine {
             task.base_branch.as_deref(),
             strategy,
             commit_message,
+        )?;
+
+        if pre_check_dirty && result.merged {
+            self.publish_conflicts_updated();
+        }
+
+        self.storage.append_audit_log(
+            "task_integrated",
+            Some(id.as_str()),
+            &format!("{strategy:?}"),
         )?;
 
         if approve_on_success
@@ -630,11 +646,6 @@ impl RuntimeEngine {
             result.approved = true;
         }
 
-        self.storage.append_audit_log(
-            "task_integrated",
-            Some(id.as_str()),
-            &format!("{strategy:?}"),
-        )?;
         Ok(result)
     }
 
@@ -651,12 +662,31 @@ impl RuntimeEngine {
             )));
         }
 
-        let fallback_wt = task
-            .repo_path
-            .join(".steadloop")
-            .join("worktrees")
-            .join(id.as_str());
+        let expected_parent = task.repo_path.join(".steadloop").join("worktrees");
+        let fallback_wt = expected_parent.join(id.as_str());
         let wt = task.worktree_path.as_deref().unwrap_or(&fallback_wt);
+
+        if wt.exists() {
+            let canon_parent = expected_parent.canonicalize().map_err(|e| {
+                SteadloopError::Worktree(format!(
+                    "failed to canonicalize worktrees directory {}: {e}",
+                    expected_parent.display()
+                ))
+            })?;
+            let canon_wt = wt.canonicalize().map_err(|e| {
+                SteadloopError::Worktree(format!(
+                    "failed to canonicalize worktree path {}: {e}",
+                    wt.display()
+                ))
+            })?;
+            if !canon_wt.starts_with(&canon_parent) || canon_wt == canon_parent {
+                return Err(SteadloopError::Worktree(format!(
+                    "refusing to clean up worktree outside {}: {}",
+                    expected_parent.display(),
+                    wt.display()
+                )));
+            }
+        }
 
         let res = self.worktrees.cleanup_worktree(
             &task.repo_path,

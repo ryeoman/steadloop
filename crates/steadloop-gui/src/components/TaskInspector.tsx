@@ -159,12 +159,12 @@ export function TaskInspector({
   const [integrationLoading, setIntegrationLoading] = useState(false);
   const [integrationStrategy, setIntegrationStrategy] =
     useState<IntegrationStrategy>("merge_no_ff");
-  const [approveOnSuccess, setApproveOnSuccess] = useState(true);
+  const [approveOnSuccess, setApproveOnSuccess] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
   const [integrationResult, setIntegrationResult] =
     useState<IntegrationResult | null>(null);
   const [copiedPatch, setCopiedPatch] = useState(false);
-  const [deleteBranchOnCleanup, setDeleteBranchOnCleanup] = useState(true);
+  const [deleteBranchOnCleanup, setDeleteBranchOnCleanup] = useState(false);
 
   const maxKnownSeqRef = useRef<Map<string, number>>(new Map());
   const diffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -172,6 +172,8 @@ export function TaskInspector({
   const logOffsetRef = useRef<number>(0);
 
   const activeTaskId = task?.id ?? null;
+  const activeTaskIdRef = useRef<string | null>(activeTaskId);
+  activeTaskIdRef.current = activeTaskId;
   const isLiveStream = streamMode === "live";
   const effectiveTask = detail?.task ?? task;
   const canShowIntegration = Boolean(
@@ -204,11 +206,11 @@ export function TaskInspector({
     setIntegrationCheck(null);
     setIntegrationLoading(false);
     setIntegrationStrategy("merge_no_ff");
-    setApproveOnSuccess(true);
+    setApproveOnSuccess(false);
     setCommitMessage(task?.title ? `feat: ${task.title}` : "");
     setIntegrationResult(null);
     setCopiedPatch(false);
-    setDeleteBranchOnCleanup(true);
+    setDeleteBranchOnCleanup(false);
     lastToolSeqRef.current = 0;
   }, [activeTaskId]);
 
@@ -217,11 +219,15 @@ export function TaskInspector({
       setIntegrationLoading(true);
       try {
         const check = await api.getTaskIntegrationCheck(taskId);
+        if (activeTaskIdRef.current !== taskId) return;
         setIntegrationCheck(check);
       } catch (e) {
+        if (activeTaskIdRef.current !== taskId) return;
         onError(String(e));
       } finally {
-        setIntegrationLoading(false);
+        if (activeTaskIdRef.current === taskId) {
+          setIntegrationLoading(false);
+        }
       }
     },
     [onError],
@@ -508,6 +514,45 @@ export function TaskInspector({
     await navigator.clipboard.writeText(diff.full_diff);
     setCopiedDiff(true);
     setTimeout(() => setCopiedDiff(false), 1500);
+  };
+
+  const handleIntegrate = async (taskId: string) => {
+    const msg =
+      integrationCheck?.worktree_dirty &&
+      integrationStrategy !== "export_patch"
+        ? commitMessage.trim() || null
+        : null;
+    const approve =
+      currentTask.state === "REVIEW_REQUIRED" &&
+      integrationStrategy !== "export_patch"
+        ? approveOnSuccess
+        : false;
+    await runAction(async () => {
+      const res = await api.integrateTask(
+        taskId,
+        integrationStrategy,
+        approve,
+        msg,
+      );
+      if (activeTaskIdRef.current !== taskId) return;
+      setIntegrationResult(res);
+      setCopiedPatch(false);
+      await loadIntegrationCheck(taskId);
+      onTaskUpdated();
+    });
+  };
+
+  const handleCleanupWorktree = async (taskId: string) => {
+    await runAction(async () => {
+      const res = await api.cleanupTaskWorktree(
+        taskId,
+        deleteBranchOnCleanup,
+      );
+      if (activeTaskIdRef.current !== taskId) return;
+      if (res.removed_worktree) {
+        setIntegrationCheck(null);
+      }
+    });
   };
 
   const tabs: { id: InspectorTab; label: string; icon: typeof Terminal; count?: number }[] = [
@@ -901,6 +946,9 @@ export function TaskInspector({
             {currentTask.worktree_path &&
               (currentTask.state === "REVIEW_REQUIRED" ||
                 currentTask.state === "COMPLETED") && (() => {
+                const ffBlocked =
+                  integrationStrategy === "merge_ff_only" &&
+                  !integrationCheck?.can_ff;
                 const canMergeWithDirtyWorktree = Boolean(
                   integrationCheck &&
                     integrationCheck.worktree_dirty &&
@@ -912,6 +960,7 @@ export function TaskInspector({
                   actionBusy ||
                   integrationLoading ||
                   !integrationCheck ||
+                  ffBlocked ||
                   (integrationStrategy !== "export_patch" &&
                     !integrationCheck.can_merge &&
                     !canMergeWithDirtyWorktree);
@@ -1102,27 +1151,7 @@ export function TaskInspector({
                       <button
                         className="btn btn-primary"
                         disabled={integrateDisabled}
-                        onClick={() =>
-                          void runAction(async () => {
-                            const msg =
-                              integrationCheck?.worktree_dirty &&
-                              integrationStrategy !== "export_patch"
-                                ? commitMessage.trim() || null
-                                : null;
-                            const res = await api.integrateTask(
-                              currentTask.id,
-                              integrationStrategy,
-                              currentTask.state === "REVIEW_REQUIRED" &&
-                                integrationStrategy !== "export_patch"
-                                ? approveOnSuccess
-                                : false,
-                              msg,
-                            );
-                            setIntegrationResult(res);
-                            setCopiedPatch(false);
-                            await loadIntegrationCheck(currentTask.id);
-                          })
-                        }
+                        onClick={() => void handleIntegrate(currentTask.id)}
                       >
                         <GitMerge size={12} />
                         Integrate
@@ -1201,13 +1230,15 @@ export function TaskInspector({
                           {integrationResult.patch && (
                             <button
                               className="btn"
-                              onClick={async () => {
+                              onClick={() => {
                                 if (!integrationResult.patch) return;
-                                await navigator.clipboard.writeText(
-                                  integrationResult.patch,
-                                );
-                                setCopiedPatch(true);
-                                setTimeout(() => setCopiedPatch(false), 1500);
+                                navigator.clipboard
+                                  .writeText(integrationResult.patch)
+                                  .then(() => {
+                                    setCopiedPatch(true);
+                                    setTimeout(() => setCopiedPatch(false), 1500);
+                                  })
+                                  .catch((e) => onError(String(e)));
                               }}
                             >
                               {copiedPatch ? (
@@ -1321,17 +1352,7 @@ export function TaskInspector({
                     <button
                       className="btn btn-danger"
                       disabled={actionBusy}
-                      onClick={() =>
-                        void runAction(async () => {
-                          const res = await api.cleanupTaskWorktree(
-                            currentTask.id,
-                            deleteBranchOnCleanup,
-                          );
-                          if (res.removed_worktree) {
-                            setIntegrationCheck(null);
-                          }
-                        })
-                      }
+                      onClick={() => void handleCleanupWorktree(currentTask.id)}
                     >
                       <Trash2 size={12} />
                       Clean Up Worktree

@@ -628,12 +628,13 @@ async fn handle_integrate_task(
 async fn handle_cleanup_worktree(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(req): Json<CleanupWorktreeRequest>,
+    body: Option<Json<CleanupWorktreeRequest>>,
 ) -> std::result::Result<Json<WorktreeCleanupResult>, (StatusCode, String)> {
     let tid = TaskId::from_string(id);
+    let delete_branch = body.map(|Json(req)| req.delete_branch).unwrap_or(false);
     let res = state
         .engine
-        .cleanup_task_worktree(&tid, req.delete_branch)
+        .cleanup_task_worktree(&tid, delete_branch)
         .map_err(map_err)?;
     Ok(Json(res))
 }
