@@ -59,6 +59,10 @@ pub trait AgentProvider: Send + Sync {
     async fn detect(&self) -> bool;
     async fn health(&self) -> ProviderHealthRecord;
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;
+    /// Whether the agent can run commands, such as tests, without a person to approve them.
+    fn can_run_commands(&self) -> bool {
+        true
+    }
     async fn execute(
         &self,
         req: ExecutionRequest,
@@ -589,6 +593,11 @@ impl AntigravityAdapter {
 impl AgentProvider for AntigravityAdapter {
     fn id(&self) -> ProviderId {
         ProviderId::Antigravity
+    }
+
+    /// `agy -p` ends the whole run when a command is denied, so the prompt forbids commands.
+    fn can_run_commands(&self) -> bool {
+        false
     }
 
     async fn detect(&self) -> bool {

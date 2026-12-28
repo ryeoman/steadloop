@@ -67,7 +67,12 @@ interface TaskCanvasProps {
   onOpenEditor: (path: string) => void;
   onRunProjectCommand: (projectId: string) => void;
   onSetProjectRunCommand: (projectId: string, command: string | null) => void;
-  onSetProjectChecks: (projectId: string, setup: string, check: string) => void;
+  onSetProjectChecks: (
+    projectId: string,
+    setup: string,
+    check: string,
+    copyFiles: string[],
+  ) => void;
 }
 
 function TaskCanvasInner(props: TaskCanvasProps) {

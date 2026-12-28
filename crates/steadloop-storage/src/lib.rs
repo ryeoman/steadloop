@@ -185,6 +185,12 @@ impl Storage {
         Self::ensure_column(&conn, "projects", "check_command", "TEXT")?;
         Self::ensure_column(
             &conn,
+            "projects",
+            "copy_files_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        Self::ensure_column(
+            &conn,
             "checkpoints",
             "progress_json",
             "TEXT NOT NULL DEFAULT '{}'",
@@ -1107,6 +1113,7 @@ impl Storage {
             run_command: None,
             setup_command: None,
             check_command: None,
+            copy_files: vec![],
         };
         conn.execute(
             "INSERT INTO projects (id, name, repo_path, default_branch, created_at)
@@ -1133,6 +1140,8 @@ impl Storage {
             run_command: row.get("run_command")?,
             setup_command: row.get("setup_command")?,
             check_command: row.get("check_command")?,
+            copy_files: serde_json::from_str(&row.get::<_, String>("copy_files_json")?)
+                .unwrap_or_default(),
         })
     }
 
@@ -1197,6 +1206,19 @@ impl Storage {
                 check_command.and_then(non_blank),
                 id,
             ],
+            Self::row_to_project,
+        )
+        .optional()
+        .map_err(|e| SteadloopError::Storage(e.to_string()))?
+        .ok_or_else(|| SteadloopError::NotFound(format!("project {id}")))
+    }
+
+    /// Replaces the list of ignored files that new worktrees get a copy of.
+    pub fn set_project_copy_files(&self, id: &str, files: &[String]) -> Result<ProjectRecord> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "UPDATE projects SET copy_files_json = ?1 WHERE id = ?2 RETURNING *",
+            params![serde_json::to_string(files).unwrap(), id],
             Self::row_to_project,
         )
         .optional()

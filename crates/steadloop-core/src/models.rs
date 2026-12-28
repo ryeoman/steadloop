@@ -202,6 +202,7 @@ pub enum BlockedReason {
     ManualPause,
     NoChanges,
     SetupFailed,
+    DependencyConflict,
 }
 
 impl BlockedReason {
@@ -224,6 +225,7 @@ impl BlockedReason {
             BlockedReason::ManualPause => "manual_pause",
             BlockedReason::NoChanges => "no_changes",
             BlockedReason::SetupFailed => "setup_failed",
+            BlockedReason::DependencyConflict => "dependency_conflict",
         }
     }
 }
@@ -508,6 +510,9 @@ pub struct ProjectRecord {
     /// Decides whether finished work is good enough for review, such as `npm test`.
     #[serde(default)]
     pub check_command: Option<String>,
+    /// Files that git ignores but tasks need, such as `.env`, relative to the repository.
+    #[serde(default)]
+    pub copy_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -120,6 +120,8 @@ An agent that hits a limit cannot be asked for a summary, so `progress` is worke
 ### Project Checks
 A project can have a `setup_command` and a `check_command`. Both run while the task is `RUNNING`, so it can still be cancelled, paused or handed off. They are recorded as `check_started` and `check_finished` events.
 
+The project's `copy_files` are copied into the worktree first, if they are missing there.
+
 1. **Setup** runs before the agent if the worktree is new, or if the current setup command has not passed there yet. If it fails, the task is `BLOCKED` with `setup_failed`.
 2. **Check** runs when an agent ends successfully and the task has changes. If it passes, the task goes to `REVIEW_REQUIRED`.
 3. If it fails or times out, Steadloop saves a checkpoint and starts another attempt, with the same agent if that is available. This does not count as a handoff. There are at most `max_check_repairs` (2) of these since the user's last message.
@@ -141,6 +143,15 @@ A project can have a `setup_command` and a `check_command`. Both run while the t
    - Antigravity finishes the remaining implementation and tests, returning a normalized `AgentResult` for human/orchestrator review.
 
 The reverse direction (**Antigravity -> Claude**) follows the exact same protocol.
+
+---
+
+### Dependent Tasks
+A task with `depends_on` waits until a person approved every task it depends on. Its worktree then starts from the base branch plus the work of those tasks in the same repository, merged or not, including uncommitted files. Their worktrees and branches are not changed. The starting commit is kept in `refs/steadloop/start/<task-id>` until the task's branch is deleted.
+
+- Work that is already in the base branch adds nothing.
+- If the work conflicts, the task is `BLOCKED` with `dependency_conflict` before an agent starts. Merge the finished tasks, then resume it.
+- Merging a dependent task also merges the unmerged work it was built on. The integration check warns about that.
 
 ---
 

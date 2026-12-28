@@ -163,9 +163,11 @@ An agent can say that it is done when the work is broken. Give a project a **che
 ```bash
 steadloop project set my-app --setup "npm ci" --check "npm test"
 steadloop project set my-app --setup ""   # an empty command removes it
+steadloop project set my-app --copy .env --copy config/local.json
 ```
 
 - **Setup** runs once in each new worktree, before the first agent starts. If it fails, the task is `BLOCKED` and no agent is started. Fix the command, then resume the task.
+- **Copied files** are files that git ignores, such as `.env`, so a new worktree lacks them. Steadloop copies the listed ones from the repository before setup, if the worktree doesn't have them. It refuses a file that git doesn't ignore, because its contents would end up in the diff. The task log says what was copied or skipped. Agents can read the copies.
 - **Check** runs in the worktree after an agent finishes with changed files. If it fails, its output goes back to an agent, at most twice. If it still fails, the task goes to review with the failure shown.
 - The review shows **Checked by Steadloop** apart from **Claimed by the agent**.
 - A project without a check command works as before, and the review says that Steadloop checked nothing.
@@ -216,7 +218,7 @@ For any other agent, write `~/.steadloop/agents/<id>.toml` yourself. The file na
 | `name` | The agent's name. Required. |
 | `command`, `args` | The program that speaks ACP: a name on `PATH`, or a full path. `command` is required. |
 | `billing` | `"subscription"` or `"api"`. Required. An `"api"` agent stays off unless `billing.allow_api_fallback` is on. |
-| `shell_commands` | `"deny"` (default) or `"allow"`. With `"deny"`, the agent can't run tests. |
+| `shell_commands` | `"deny"` (default) or `"allow"`. With `"deny"`, the agent can't run tests, so it is a last choice for tasks that change code. |
 | `resume` | The command that continues a session by hand. Must contain `{session_id}`. |
 | `silence_limit_secs` | How long the agent may make no progress while no tool is running, before the task moves to another agent. Default 180. |
 | `[env]` | Extra environment variables for the agent. |

@@ -50,7 +50,7 @@ No interface directly invokes provider CLIs or writes to SQLite.
 ## 4. Target Scenarios & User Stories
 
 1. **Both Claude Code and Antigravity active**
-   A developer starts a session in Claude Code and submits a multi-step implementation plan. Steadloop routes architecture/planning and integration work to Claude while delegating independent implementation, tests, or secondary review to Antigravity—or seamlessly fails over if either hits a limit.
+   A developer starts a session in Claude Code and submits a multi-step implementation plan. Steadloop routes planning and code changes to Claude, which can run tests, while delegating secondary review and research to Antigravity—or seamlessly fails over if either hits a limit.
 2. **Only Claude Code subscription active**
    Steadloop detects that Antigravity is unavailable or unauthenticated and routes all roles (`planner`, `coder`, `reviewer`, `tester`, `debugger`) to Claude Code without failing or requiring prompt changes.
 3. **Only Antigravity subscription active**

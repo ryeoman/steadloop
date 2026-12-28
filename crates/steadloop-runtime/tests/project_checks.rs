@@ -244,6 +244,99 @@ async fn setup_runs_once_before_the_agent_and_blocks_the_task_if_it_fails() {
     assert!(matches!(events[0].kind, AgentEventKind::UserMessage { .. }));
 }
 
+#[tokio::test]
+async fn a_dependent_task_builds_on_approved_but_unmerged_work() {
+    let f = Fixture::new(None, None).await;
+    f.claude.push_behavior(writes("x.txt"));
+    f.claude.push_behavior(writes("y.txt"));
+    let x = f.submit(AgentRole::Coder);
+    let submit_dependent = || {
+        f.engine
+            .submit_task(&TaskSpec {
+                title: "Build on X".into(),
+                prompt: "Use X".into(),
+                role: AgentRole::Coder,
+                complexity: TaskComplexity::Medium,
+                effort: EffortLevel::Medium,
+                repo_path: f.repo.path().to_path_buf(),
+                base_branch: Some("main".into()),
+                routing_policy: RoutingPolicy::PreferClaude,
+                idempotency_key: None,
+                acceptance_criteria: vec![],
+                depends_on: vec![x.id.clone()],
+            })
+            .unwrap()
+    };
+    let y = submit_dependent();
+    f.run(&x).await;
+    assert_eq!(f.run(&y).await.state, TaskState::Pending);
+    f.engine.approve_task(&x.id).unwrap();
+
+    let done = f.run(&y).await;
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    let worktree = done.worktree_path.unwrap();
+    assert!(worktree.join("x.txt").exists() && worktree.join("y.txt").exists());
+    assert!(f.claude.seen_prompts()[1].contains("- Build feature X\n"));
+    let warnings = f.engine.integration_check(&y.id).unwrap().warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("from 'Build feature X'")),
+        "{warnings:?}"
+    );
+
+    // X's work alone is not work of the next task.
+    f.claude.push_behavior(MockBehavior::Succeed {
+        output: "nothing to do".into(),
+        files_to_write: vec![],
+    });
+    let idle = f.run(&submit_dependent()).await;
+    assert_eq!(idle.blocked_reason, Some(BlockedReason::NoChanges));
+
+    // Main moves on in a way that X's work does not fit.
+    std::fs::write(f.repo.path().join("x.txt"), "other\n").unwrap();
+    for args in [&["add", "x.txt"][..], &["commit", "-m", "other x"]] {
+        let git = Command::new("git")
+            .current_dir(f.repo.path())
+            .args(args)
+            .output();
+        assert!(git.unwrap().status.success());
+    }
+    let blocked = f.run(&submit_dependent()).await;
+    assert_eq!(
+        blocked.blocked_reason,
+        Some(BlockedReason::DependencyConflict)
+    );
+}
+
+#[tokio::test]
+async fn listed_ignored_files_are_there_before_setup() {
+    let f = Fixture::new(Some("grep -q A=1 .env"), None).await;
+    std::fs::write(f.repo.path().join(".git/info/exclude"), ".env\nmissing\n").unwrap();
+    std::fs::write(f.repo.path().join(".env"), "A=1\n").unwrap();
+    let project = &f.engine.storage.list_projects().unwrap()[0];
+    let set = |files: &[&str]| {
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        f.engine
+            .set_project_copy_files(project.id.as_str(), &files)
+            .map(|p| p.copy_files)
+    };
+    assert!(set(&["../secret"]).is_err());
+    assert!(set(&["tracked.txt"]).is_err());
+    assert_eq!(
+        set(&[" .env ", "", ".env", "missing"]).unwrap(),
+        [".env", "missing"]
+    );
+
+    let task = f.submit(AgentRole::Coder);
+    f.claude.push_behavior(writes("feature.txt"));
+    let done = f.run(&task).await;
+    assert_eq!(done.state, TaskState::ReviewRequired);
+    f.engine.approve_task(&task.id).unwrap();
+    let diff = f.engine.integration_check(&task.id).unwrap();
+    assert!(!format!("{diff:?}").contains(".env"));
+}
+
 async fn wait_for(path: &Path) {
     for _ in 0..200 {
         if path.exists() {

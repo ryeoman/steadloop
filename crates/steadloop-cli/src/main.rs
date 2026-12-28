@@ -236,13 +236,19 @@ struct ProjectChecksArgs {
     /// Must pass before work counts as finished, such as "npm test" ("" removes it)
     #[arg(long, value_name = "COMMAND")]
     check: Option<String>,
+    /// A file that git ignores but tasks need, such as ".env". Repeat it for more files. This
+    /// replaces the list ("" empties it). Agents can read the copies
+    #[arg(long, value_name = "FILE")]
+    copy: Option<Vec<String>>,
 }
 
 impl ProjectChecksArgs {
     fn into_request(self) -> Option<SetProjectChecksRequest> {
-        (self.setup.is_some() || self.check.is_some()).then_some(SetProjectChecksRequest {
+        let changes = self.setup.is_some() || self.check.is_some() || self.copy.is_some();
+        changes.then_some(SetProjectChecksRequest {
             setup_command: self.setup,
             check_command: self.check,
+            copy_files: self.copy,
         })
     }
 }
@@ -1236,7 +1242,7 @@ async fn handle_project(
         }
         ProjectAction::Set { id_or_name, checks } => {
             let Some(req) = checks.into_request() else {
-                anyhow::bail!("nothing to change: pass --setup or --check");
+                anyhow::bail!("nothing to change: pass --setup, --check or --copy");
             };
             let projects = client.list_projects().await?;
             let id = projects
@@ -1268,6 +1274,9 @@ fn print_project_checks(project: &ProjectRecord) {
         "  Check: {}",
         project.check_command.as_deref().unwrap_or("not set")
     );
+    if !project.copy_files.is_empty() {
+        println!("  Copied files: {}", project.copy_files.join(", "));
+    }
 }
 
 fn select_hosts(host: HostArg) -> Vec<Box<dyn HostIntegration>> {
