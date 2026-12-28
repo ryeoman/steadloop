@@ -122,6 +122,7 @@ async fn failed_checks_go_back_to_the_same_agent_until_they_pass() {
     assert!(prompts[0].contains(NEEDS_FIX));
     assert!(!prompts[0].contains("Last Checks Run"));
     assert!(prompts[1].contains("Checks failed: `test -f fix.txt"));
+    assert!(prompts[1].contains("What the checks ask for is part of this task"));
     assert!(prompts[1].contains("(exit status 1; 4 passed, 1 failed)"));
     assert!(prompts[1].contains("> test result: FAILED. 4 passed; 1 failed;\n"));
 

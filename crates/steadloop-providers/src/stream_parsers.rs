@@ -346,8 +346,11 @@ impl ClaudeStreamParser {
                     } else {
                         pending.initial_input
                     };
-                    if let Some(ref cid) = pending.call_id {
-                        self.emitted_tool_ids.insert(cid.clone());
+                    // The full assistant message can arrive before this event.
+                    if let Some(ref cid) = pending.call_id
+                        && !self.emitted_tool_ids.insert(cid.clone())
+                    {
+                        return vec![];
                     }
                     return vec![build_tool_started(
                         pending.call_id,
@@ -1144,6 +1147,19 @@ mod tests {
         // 4. Subsequent assistant message with same call_id does NOT duplicate
         let evs = p.parse_line(
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+        );
+        assert!(evs.is_empty());
+
+        // The same when that message comes before content_block_stop
+        p.parse_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu-3","name":"Bash","input":{}}}}"#,
+        );
+        let evs = p.parse_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-3","name":"Bash","input":{"command":"ls"}}]}}"#,
+        );
+        assert_eq!(evs.len(), 1);
+        let evs = p.parse_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#,
         );
         assert!(evs.is_empty());
 
