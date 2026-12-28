@@ -3073,8 +3073,9 @@ fn handoff_section(cp: &Checkpoint) -> String {
                     out.push_str(&format!("> {line}\n"));
                 }
                 out.push_str(
-                    "Fix the cause. If a failure has nothing to do with this task, leave it \
-                     alone and say so in your reply.\n",
+                    "Fix this now. What the checks ask for is part of this task, even if it isn't \
+                     about the code, such as a missing changelog entry. Leave a failure alone \
+                     only if it was there before this change, and say so in your reply.\n",
                 );
             }
         }
